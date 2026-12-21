@@ -401,6 +401,31 @@ static int game_main(void)
         nfsu2_car_detail_init(ck);
     }
 
+#if defined(NFSU2_VULKAN)
+    /* Widescreen picture aspect (recomp_manual.c nfsu2_aspect_init):
+     * NFSU2_ASPECT=16:10 (or 1.6) renders the 16:9 width of view with more
+     * rows instead of a 16:9 picture whose sides a 16:10 screen cuts off;
+     * the renderer presents the anamorphic 640x480 at that aspect. Steam
+     * Deck default 16:10; 16:9 elsewhere. Vulkan builds only (nv2a_gl
+     * presents 16:9). */
+    {
+        extern void nfsu2_aspect_init(float a);
+        extern float nfsu2_wide_aspect;
+        extern volatile float nv2a_vk_wide_aspect;
+        const char *e = getenv("NFSU2_ASPECT");
+        unsigned aw, ah;
+        float a = 0.0f;
+        if (e && sscanf(e, "%u:%u", &aw, &ah) == 2 && aw && ah)
+            a = (float)aw / (float)ah;
+        else if (e && *e)
+            a = (float)atof(e);
+        if (a > 0.0f) {
+            nfsu2_aspect_init(a);
+            nv2a_vk_wide_aspect = nfsu2_wide_aspect;
+        }
+    }
+#endif
+
     /* The emulated APU. DirectSound's accesses reach it through the MMIO
      * accessors the DSOUND section is lifted with (regen.sh passes
      * --mmio-sections DSOUND), so the APU registers stay plain memory and no

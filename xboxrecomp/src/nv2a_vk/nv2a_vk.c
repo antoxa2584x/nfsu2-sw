@@ -64,6 +64,7 @@
 #include <glslang/Public/resource_limits_c.h>
 
 #include <pthread.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -85,6 +86,7 @@ static uint32_t s_frame;
 static int s_tex_changes = -1;
 static int s_drew_any;
 static int fxaa_on(void);
+static int fsr_on(void);
 static const uint32_t *s_regs;
 static const Nv2aRawBatch *s_batch;
 
@@ -318,11 +320,18 @@ static double   s_scale = 1.0, s_scale_x = 1.0, s_xratio = 1.0;
 static int      s_square, s_square_env;
 
 /* Picture options set at run time (NFSU2: Options -> Video), read by the
- * renderer: FXAA on/off (at every present), anisotropic level 1..16 (per
+ * renderer: FXAA on/off (at every present), FSR 1 upscaling on/off (at
+ * every present that enlarges the picture), anisotropic level 1..16 (per
  * sampler key, capped by RECOMP_VK_ANISO and the device) and square pixels
  * on/off (at the next flip, like nv2a_vk_scale_pct). The env switches
- * (RECOMP_VK_FXAA=0, RECOMP_VK_SQUARE=0, ...) still force them off. */
+ * (RECOMP_VK_FXAA=0, RECOMP_VK_FSR=0, RECOMP_VK_SQUARE=0, ...) still force
+ * them off. */
 volatile int nv2a_vk_fxaa = 1;
+volatile int nv2a_vk_fsr = 1;
+/* The screen aspect of a widescreen title's anamorphic 640x480 (the title
+ * sets it at boot: NFSU2_ASPECT; 16:9 is what the Xbox's TVs showed).
+ * Presenting and square pixels follow it. */
+volatile float nv2a_vk_wide_aspect = 16.0f / 9.0f;
 volatile int nv2a_vk_aniso = 16;
 volatile int nv2a_vk_square = 1;
 static uint32_t s_max_size = 4096;
@@ -336,7 +345,8 @@ volatile int nv2a_vk_scale_pct;
  * by the device's image limits. */
 static void stored_size(uint32_t w, uint32_t h, uint32_t *pw, uint32_t *ph)
 {
-    double kx = s_scale_x * (s_square ? (w < 1280 ? 4.0 / 3.0 : 2.0 / 3.0) : 1.0), ky = s_scale;
+    double sq = nv2a_vk_wide_aspect * 0.75;     /* 4/3 at 16:9 */
+    double kx = s_scale_x * (s_square ? (w < 1280 ? sq : sq * 0.5) : 1.0), ky = s_scale;
     if (w * kx > (double)s_max_size)
         kx = (double)s_max_size / w;
     if (h * ky > (double)s_max_size)
@@ -2633,11 +2643,12 @@ static int ready(void)
     clear_image_color(s_dummy_cube_img, 0, 0, 0, 0);
     s_state = 1;
     fprintf(stderr, "  [VK] ready%s: BC %s, depth %s, depth clamp %s, UBO align %u,"
-            " mips %s (bias %g), aniso %gx, FXAA %s\n",
+            " mips %s (bias %g), aniso %gx, FXAA %s, FSR %s\n",
             s_headless ? " (headless)" : "", s_have_bc ? "yes" : "no",
             s_depth_fmt == VK_FORMAT_D24_UNORM_S8_UINT ? "D24S8" : "D32S8",
             s_have_depth_clamp ? "yes" : "no", (unsigned)s_ubo_align,
-            s_mips ? "yes" : "no", s_lod_bias, s_aniso, fxaa_on() ? "on" : "off");
+            s_mips ? "yes" : "no", s_lod_bias, s_aniso, fxaa_on() ? "on" : "off",
+            fsr_on() ? "on" : "off");
     prewarm();
     return 1;
 }
@@ -3125,7 +3136,7 @@ typedef struct {
  * by their exact bytes among this command buffer's uploads and the earlier
  * ring offset is used again; descriptors are pushed only for the bindings
  * whose buffer, offset, view or sampler changed (push descriptors keep the
- * rest until another layout's push disturbs them: present_fxaa). Less ring,
+ * rest until another layout's push disturbs them: pp_pass). Less ring,
  * fewer NVK descriptor writes. RECOMP_VK_STATE_CACHE=0 off. */
 #define UCACHE_BYTES 512
 #define UCACHE_SLOTS 64
@@ -3773,16 +3784,30 @@ static void dump_surface(VkSurf *s, const char *path)
     vkFreeMemory(s_dev, mem, NULL);
 }
 
-/* ── Present pass (FXAA) ──────────────────────────────────────────────
+/* ── Present pass (FXAA, FSR 1) ───────────────────────────────────────
  * RECOMP_VK_FXAA=0: the presented surface is blitted to the swapchain as
  * before. Otherwise one full-screen draw scales it with FXAA 3.11 (quality
  * preset, 8 search steps) worked out in the surface's texels: a fixed GPU
- * cost per frame, no draws or CPU work added. */
-static int s_fxaa = -1;
+ * cost per frame, no draws or CPU work added.
+ *
+ * When the picture is shown larger than it is stored (a scale below the
+ * screen's, e.g. 1.5x = 720 rows on the Steam Deck's 800) AMD FidelityFX
+ * Super Resolution 1 enlarges it instead of the bilinear filter: FXAA at
+ * the surface's size (if on) -> EASU, the edge-adaptive upscale, into a
+ * screen-sized image -> RCAS, the contrast-adaptive sharpen, onto the
+ * swapchain. EASU/RCAS below follow ffx_fsr1.h (FP32 path, MIT licence,
+ * (c) 2021 Advanced Micro Devices), with plain texel fetches instead of
+ * gathers. Options -> Video -> Upscaling (nv2a_vk_fsr); RECOMP_VK_FSR=0
+ * off; RECOMP_VK_FSR_SHARP = RCAS sharpness in stops (0 = most, default
+ * 0.25). A picture shown at or below its stored size never uses it. */
+enum { PP_FXAA, PP_EASU, PP_RCAS, PP_KINDS };
+static int s_fxaa = -1, s_fsr = -1;
+static float s_fsr_sharp = 0.25f;
 static VkDescriptorSetLayout s_pp_dsl;
 static VkPipelineLayout      s_pp_layout;
 static VkSampler             s_pp_sampler;
-static struct { VkFormat fmt; VkPipeline pipe; } s_pp[2];
+static struct { VkFormat fmt; VkPipeline pipe; } s_pp[PP_KINDS][2];
+#define PP_FMT VK_FORMAT_B8G8R8A8_UNORM            /* the FSR chain's own images */
 
 static const char s_pp_vs[] =
     "#version 450\n"
@@ -3850,6 +3875,118 @@ static const char s_pp_fs[] =
     "    o = vec4(textureLod(src, uv, 0.0).rgb, 1.0);\n"
     "}\n";
 
+/* FSR 1 EASU: rect = the picture on the target (x, y, w, h), rcp.zw = the
+ * source's size. 12 taps around the source texel f:
+ *     b c
+ *   e f g h
+ *   i j k l
+ *     n o                                                                */
+static const char s_easu_fs[] =
+    "#version 450\n"
+    "layout(set = 0, binding = 0) uniform sampler2D src;\n"
+    "layout(push_constant) uniform P { vec4 rect; vec4 rcp; vec4 x; } pc;\n"
+    "layout(location = 0) out vec4 o;\n"
+    "vec3 T(ivec2 p) { return texelFetch(src, clamp(p, ivec2(0), ivec2(pc.rcp.zw) - 1), 0).rgb; }\n"
+    "float Lm(vec3 c) { return c.b * 0.5 + (c.r * 0.5 + c.g); }\n"
+    "void setF(inout vec2 dir, inout float len, float w,\n"
+    "          float lA, float lB, float lC, float lD, float lE) {\n"
+    "    float lenX = max(abs(lD - lC), abs(lC - lB));\n"
+    "    lenX = lenX > 0.0 ? 1.0 / lenX : 0.0;\n"
+    "    float dirX = lD - lB;\n"
+    "    dir.x += dirX * w;\n"
+    "    lenX = clamp(abs(dirX) * lenX, 0.0, 1.0);\n"
+    "    len += lenX * lenX * w;\n"
+    "    float lenY = max(abs(lE - lC), abs(lC - lA));\n"
+    "    lenY = lenY > 0.0 ? 1.0 / lenY : 0.0;\n"
+    "    float dirY = lE - lA;\n"
+    "    dir.y += dirY * w;\n"
+    "    lenY = clamp(abs(dirY) * lenY, 0.0, 1.0);\n"
+    "    len += lenY * lenY * w;\n"
+    "}\n"
+    "void tap(inout vec3 aC, inout float aW, vec2 off, vec2 dir, vec2 len2,\n"
+    "         float lob, float clp, vec3 c) {\n"
+    "    vec2 v = vec2(off.x * dir.x + off.y * dir.y, off.x * -dir.y + off.y * dir.x) * len2;\n"
+    "    float d2 = min(dot(v, v), clp);\n"
+    "    float wB = 0.4 * d2 - 1.0, wA = lob * d2 - 1.0;\n"
+    "    wB *= wB; wA *= wA;\n"
+    "    wB = 1.5625 * wB - 0.5625;\n"
+    "    float w = wB * wA;\n"
+    "    aC += c * w; aW += w;\n"
+    "}\n"
+    "void main() {\n"
+    "    vec2 pp = (gl_FragCoord.xy - pc.rect.xy) * (pc.rcp.zw / pc.rect.zw) - 0.5;\n"
+    "    vec2 fp = floor(pp);\n"
+    "    pp -= fp;\n"
+    "    ivec2 F = ivec2(fp);\n"
+    "    vec3 b = T(F + ivec2(0, -1)), c = T(F + ivec2(1, -1));\n"
+    "    vec3 e = T(F + ivec2(-1, 0)), f = T(F), g = T(F + ivec2(1, 0)), h = T(F + ivec2(2, 0));\n"
+    "    vec3 i = T(F + ivec2(-1, 1)), j = T(F + ivec2(0, 1)), k = T(F + ivec2(1, 1)), l = T(F + ivec2(2, 1));\n"
+    "    vec3 n = T(F + ivec2(0, 2)), q = T(F + ivec2(1, 2));\n"
+    "    float bL = Lm(b), cL = Lm(c), eL = Lm(e), fL = Lm(f), gL = Lm(g), hL = Lm(h);\n"
+    "    float iL = Lm(i), jL = Lm(j), kL = Lm(k), lL = Lm(l), nL = Lm(n), qL = Lm(q);\n"
+    "    vec2 dir = vec2(0.0);\n"
+    "    float len = 0.0;\n"
+    "    setF(dir, len, (1.0 - pp.x) * (1.0 - pp.y), bL, eL, fL, gL, jL);\n"
+    "    setF(dir, len, pp.x * (1.0 - pp.y), cL, fL, gL, hL, kL);\n"
+    "    setF(dir, len, (1.0 - pp.x) * pp.y, fL, iL, jL, kL, nL);\n"
+    "    setF(dir, len, pp.x * pp.y, gL, jL, kL, lL, qL);\n"
+    "    float dirR = dot(dir, dir);\n"
+    "    bool zro = dirR < 1.0 / 32768.0;\n"
+    "    dirR = zro ? 1.0 : inversesqrt(dirR);\n"
+    "    if (zro) dir.x = 1.0;\n"
+    "    dir *= dirR;\n"
+    "    len *= 0.5;\n"
+    "    len *= len;\n"
+    "    float stretch = dot(dir, dir) / max(abs(dir.x), abs(dir.y));\n"
+    "    vec2 len2 = vec2(1.0 + (stretch - 1.0) * len, 1.0 - 0.5 * len);\n"
+    "    float lob = 0.5 + ((1.0 / 4.0 - 0.04) - 0.5) * len;\n"
+    "    float clp = 1.0 / lob;\n"
+    "    vec3 mn4 = min(min(f, g), min(j, k)), mx4 = max(max(f, g), max(j, k));\n"
+    "    vec3 aC = vec3(0.0);\n"
+    "    float aW = 0.0;\n"
+    "    tap(aC, aW, vec2( 0.0, -1.0) - pp, dir, len2, lob, clp, b);\n"
+    "    tap(aC, aW, vec2( 1.0, -1.0) - pp, dir, len2, lob, clp, c);\n"
+    "    tap(aC, aW, vec2(-1.0,  1.0) - pp, dir, len2, lob, clp, i);\n"
+    "    tap(aC, aW, vec2( 0.0,  1.0) - pp, dir, len2, lob, clp, j);\n"
+    "    tap(aC, aW, vec2( 0.0,  0.0) - pp, dir, len2, lob, clp, f);\n"
+    "    tap(aC, aW, vec2(-1.0,  0.0) - pp, dir, len2, lob, clp, e);\n"
+    "    tap(aC, aW, vec2( 1.0,  1.0) - pp, dir, len2, lob, clp, k);\n"
+    "    tap(aC, aW, vec2( 2.0,  1.0) - pp, dir, len2, lob, clp, l);\n"
+    "    tap(aC, aW, vec2( 2.0,  0.0) - pp, dir, len2, lob, clp, h);\n"
+    "    tap(aC, aW, vec2( 1.0,  0.0) - pp, dir, len2, lob, clp, g);\n"
+    "    tap(aC, aW, vec2( 1.0,  2.0) - pp, dir, len2, lob, clp, q);\n"
+    "    tap(aC, aW, vec2( 0.0,  2.0) - pp, dir, len2, lob, clp, n);\n"
+    "    o = vec4(min(mx4, max(mn4, aC / aW)), 1.0);\n"
+    "}\n";
+
+/* FSR 1 RCAS with its noise limiter: the source is the EASU image, the
+ * same size as the target, read at the same pixel; x.x = sharpness
+ * (exp2(-stops)). */
+static const char s_rcas_fs[] =
+    "#version 450\n"
+    "layout(set = 0, binding = 0) uniform sampler2D src;\n"
+    "layout(push_constant) uniform P { vec4 rect; vec4 rcp; vec4 x; } pc;\n"
+    "layout(location = 0) out vec4 o;\n"
+    "vec3 T(ivec2 p) { return texelFetch(src, clamp(p, ivec2(0), ivec2(pc.rcp.zw) - 1), 0).rgb; }\n"
+    "float Lm(vec3 c) { return c.b * 0.5 + (c.r * 0.5 + c.g); }\n"
+    "void main() {\n"
+    "    ivec2 p = ivec2(gl_FragCoord.xy);\n"
+    "    vec3 b = T(p + ivec2(0, -1)), d = T(p + ivec2(-1, 0)), e = T(p);\n"
+    "    vec3 f = T(p + ivec2(1, 0)), h = T(p + ivec2(0, 1));\n"
+    "    float bL = Lm(b), dL = Lm(d), eL = Lm(e), fL = Lm(f), hL = Lm(h);\n"
+    "    float nz = 0.25 * (bL + dL + fL + hL) - eL;\n"
+    "    float rng = max(max(max(bL, dL), max(eL, fL)), hL) - min(min(min(bL, dL), min(eL, fL)), hL);\n"
+    "    nz = clamp(abs(nz) / max(rng, 1.0 / 65536.0), 0.0, 1.0);\n"
+    "    nz = -0.5 * nz + 1.0;\n"
+    "    vec3 mn4 = min(min(b, d), min(f, h)), mx4 = max(max(b, d), max(f, h));\n"
+    "    vec3 hitMin = mn4 / max(4.0 * mx4, vec3(1.0 / 65536.0));\n"
+    "    vec3 hitMax = (1.0 - mx4) / min(4.0 * mn4 - 4.0, vec3(-1.0 / 65536.0));\n"
+    "    vec3 lobe3 = max(-hitMin, hitMax);\n"
+    "    float lobe = max(-0.1875, min(max(lobe3.r, max(lobe3.g, lobe3.b)), 0.0)) * pc.x.x;\n"
+    "    lobe *= nz;\n"
+    "    o = vec4((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0), 1.0);\n"
+    "}\n";
+
 static int fxaa_on(void)
 {
     if (s_fxaa < 0) {
@@ -3857,6 +3994,20 @@ static int fxaa_on(void)
         s_fxaa = !(e && *e == '0');
     }
     return s_fxaa && nv2a_vk_fxaa;
+}
+
+static int fsr_on(void)
+{
+    if (s_fsr < 0) {
+        const char *e = getenv("RECOMP_VK_FSR");
+        s_fsr = !(e && *e == '0');
+        e = getenv("RECOMP_VK_FSR_SHARP");
+        if (e && *e)
+            s_fsr_sharp = (float)strtod(e, NULL);
+        if (s_fsr_sharp < 0.0f)
+            s_fsr_sharp = 0.0f;
+    }
+    return s_fsr && nv2a_vk_fsr;
 }
 
 /* RECOMP_PRESENT_FILL=1: fill the screen's height, cutting the sides (vk_flip). */
@@ -3870,8 +4021,32 @@ static int present_fill(void)
     return on;
 }
 
-static VkPipeline pp_pipe(VkFormat fmt)
+/* Where surface s goes on a ww x wh screen: the logical aspect (16:9 for
+ * a widescreen title), letterboxed. Rows are top-first on both sides. */
+static void present_rect(VkSurf *s, float ww, float wh, int *dx, int *dy, int *dw, int *dh)
 {
+    float lw = (float)s->w / (float)s->aa_sx, lh = (float)s->h / (float)s->aa_sy, scale;
+    if (xbox_video_widescreen() && lw < lh * 1.5f)
+        lw = lh * nv2a_vk_wide_aspect;
+    scale = ww / lw < wh / lh ? ww / lw : wh / lh;
+    /* RECOMP_PRESENT_FILL=1 (Steam Deck default): a screen narrower than
+     * the picture (16:9 on 16:10) is filled to its height and the sides
+     * are cut instead of bars above and below. Never past 4:3, where the
+     * title keeps its HUD. */
+    if (present_fill() && ww / lw < wh / lh) {
+        float fill = wh / lh;
+        if (lw * fill > ww * (lw / lh) / (4.0f / 3.0f))
+            fill = ww * (lw / lh) / (4.0f / 3.0f) / lw;
+        scale = fill;
+    }
+    *dw = (int)(lw * scale); *dh = (int)(lh * scale);
+    *dx = ((int)ww - *dw) / 2; *dy = ((int)wh - *dh) / 2;
+}
+
+static VkPipeline pp_pipe(int kind, VkFormat fmt)
+{
+    static const char *const fs_src[PP_KINDS] = { s_pp_fs, s_easu_fs, s_rcas_fs };
+    static const char *const name[PP_KINDS] = { "FXAA", "FSR EASU", "FSR RCAS" };
     VkGraphicsPipelineCreateInfo ci = { VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
     VkPipelineShaderStageCreateInfo st[2];
     VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
@@ -3889,13 +4064,13 @@ static VkPipeline pp_pipe(VkFormat fmt)
     int i;
 
     for (i = 0; i < 2; i++)
-        if (s_pp[i].pipe && s_pp[i].fmt == fmt)
-            return s_pp[i].pipe;
+        if (s_pp[kind][i].pipe && s_pp[kind][i].fmt == fmt)
+            return s_pp[kind][i].pipe;
     if (!s_pp_layout) {
         VkDescriptorSetLayoutBinding b = { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
                                            VK_SHADER_STAGE_FRAGMENT_BIT, NULL };
         VkDescriptorSetLayoutCreateInfo lci = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-        VkPushConstantRange pr = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32 };
+        VkPushConstantRange pr = { VK_SHADER_STAGE_FRAGMENT_BIT, 0, 48 };
         VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
         VkSamplerCreateInfo sci = { VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
         lci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
@@ -3915,7 +4090,7 @@ static VkPipeline pp_pipe(VkFormat fmt)
             return VK_NULL_HANDLE;
     }
     vs = compile(GLSLANG_STAGE_VERTEX, s_pp_vs);
-    fs = compile(GLSLANG_STAGE_FRAGMENT, s_pp_fs);
+    fs = compile(GLSLANG_STAGE_FRAGMENT, fs_src[kind]);
     if (vs && fs) {
         memset(st, 0, sizeof st);
         st[0].sType = st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -3955,26 +4130,31 @@ static VkPipeline pp_pipe(VkFormat fmt)
     if (vs) vkDestroyShaderModule(s_dev, vs, NULL);
     if (fs) vkDestroyShaderModule(s_dev, fs, NULL);
     if (!pipe) {
-        LOGE("FXAA pipeline failed; presenting with a blit\n");
-        s_fxaa = 0;
+        LOGE("%s pipeline failed; presenting without it\n", name[kind]);
+        if (kind == PP_FXAA)
+            s_fxaa = 0;
+        else
+            s_fsr = 0;
         return VK_NULL_HANDLE;
     }
-    i = s_pp[0].pipe ? 1 : 0;
-    if (s_pp[i].pipe)
-        vkDestroyPipeline(s_dev, s_pp[i].pipe, NULL);   /* a third format: never in practice */
-    s_pp[i].fmt = fmt;
-    s_pp[i].pipe = pipe;
+    i = s_pp[kind][0].pipe ? 1 : 0;
+    if (s_pp[kind][i].pipe)                     /* a third format: never in practice */
+        vkDestroyPipeline(s_dev, s_pp[kind][i].pipe, NULL);
+    s_pp[kind][i].fmt = fmt;
+    s_pp[kind][i].pipe = pipe;
     return pipe;
 }
 
-/* Surface s, FXAA'd and scaled into the rectangle (dx, dy, dw, dh) of dst
- * (cleared to black around it), left in layout `final`. Recorded outside
- * rendering; 0 = not recorded (use the blit). */
-static int present_fxaa(VkSurf *s, VkImage dst, VkImageView dview, VkFormat fmt, VkExtent2D ext,
-                        int dx, int dy, int dw, int dh, VkImageLayout final,
-                        VkPipelineStageFlags final_stage)
+/* One present-chain draw: source view (sw x sh, GENERAL) through `kind`
+ * into the rectangle (dx, dy, dw, dh) of dst (cleared to black around
+ * it), left in layout `final`. Recorded outside rendering; 0 = not
+ * recorded. */
+static int pp_pass(int kind, VkImageView src, uint32_t sw, uint32_t sh,
+                   VkImage dst, VkImageView dview, VkFormat fmt, VkExtent2D ext,
+                   int dx, int dy, int dw, int dh, VkImageLayout final,
+                   VkPipelineStageFlags final_stage)
 {
-    VkPipeline pipe = pp_pipe(fmt);
+    VkPipeline pipe = pp_pipe(kind, fmt);
     VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
     VkRenderingAttachmentInfo ca = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO };
     VkRenderingInfo ri = { VK_STRUCTURE_TYPE_RENDERING_INFO };
@@ -3992,7 +4172,7 @@ static int present_fxaa(VkSurf *s, VkImage dst, VkImageView dview, VkFormat fmt,
     }
     VkDescriptorImageInfo ii;
     VkWriteDescriptorSet wr = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-    float pc[8];
+    float pc[12];
 
     if (!pipe || !dview)
         return 0;
@@ -4006,7 +4186,10 @@ static int present_fxaa(VkSurf *s, VkImage dst, VkImageView dview, VkFormat fmt,
     b.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
     b.subresourceRange.levelCount = 1;
     b.subresourceRange.layerCount = 1;
-    vkCmdPipelineBarrier(s_cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+    /* The FSR chain's images are read by the previous frame's next pass:
+     * wait for its fragment shaders before overwriting them. */
+    vkCmdPipelineBarrier(s_cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &b);
     ca.imageView = dview;
     ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -4022,7 +4205,7 @@ static int present_fxaa(VkSurf *s, VkImage dst, VkImageView dview, VkFormat fmt,
     vkCmdSetViewport(s_cb, 0, 1, &vp);
     vkCmdSetScissor(s_cb, 0, 1, &sc);
     ii.sampler = s_pp_sampler;
-    ii.imageView = s->view;
+    ii.imageView = src;
     ii.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
     wr.dstBinding = 0;
     wr.descriptorCount = 1;
@@ -4031,7 +4214,9 @@ static int present_fxaa(VkSurf *s, VkImage dst, VkImageView dview, VkFormat fmt,
     p_push_desc(s_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, s_pp_layout, 0, 1, &wr);
     s_desc_cb_gen = 0;                  /* s_layout's pushed set is disturbed */
     pc[0] = (float)dx; pc[1] = (float)dy; pc[2] = (float)dw; pc[3] = (float)dh;
-    pc[4] = 1.0f / (float)s->pw; pc[5] = 1.0f / (float)s->ph; pc[6] = pc[7] = 0.0f;
+    pc[4] = 1.0f / (float)sw; pc[5] = 1.0f / (float)sh;
+    pc[6] = (float)sw; pc[7] = (float)sh;
+    pc[8] = exp2f(-s_fsr_sharp); pc[9] = pc[10] = pc[11] = 0.0f;
     vkCmdPushConstants(s_cb, s_pp_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof pc, pc);
     vkCmdDraw(s_cb, 3, 1, 0, 0);
     p_end_rendering(s_cb);
@@ -4045,29 +4230,88 @@ static int present_fxaa(VkSurf *s, VkImage dst, VkImageView dview, VkFormat fmt,
     return 1;
 }
 
+/* A w x h image of the present chain (PP_FMT), made or remade on a size
+ * change; 0 = none. */
+static int pp_target(VkSurf *t, uint32_t w, uint32_t h, VkImageUsageFlags extra)
+{
+    if (t->image && (t->pw != w || t->ph != h)) {
+        garbage_add(t->image, t->view, t->mem);
+        memset(t, 0, sizeof *t);
+    }
+    if (!t->image) {
+        if (!make_image(w, h, PP_FMT, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                        VK_IMAGE_USAGE_SAMPLED_BIT | extra,
+                        VK_IMAGE_ASPECT_COLOR_BIT, &t->image, &t->view, &t->mem)) {
+            memset(t, 0, sizeof *t);
+            return 0;
+        }
+        t->pw = t->w = w;
+        t->ph = t->h = h;
+    }
+    return 1;
+}
+
+/* Surface s into the rectangle (dx, dy, dw, dh) of dst (ext big), cleared
+ * to black around it, left in layout `final`: FXAA and/or FSR 1, as the
+ * options say. 0 = nothing recorded (the caller blits). */
+static int present_picture(VkSurf *s, VkImage dst, VkImageView dview, VkFormat fmt,
+                           VkExtent2D ext, int dx, int dy, int dw, int dh,
+                           VkImageLayout final, VkPipelineStageFlags final_stage)
+{
+    static VkSurf aa, up;               /* FXAA'd source; EASU output */
+
+    if (fsr_on() && dh > (int)s->ph) {
+        VkImageView src = s->view;
+        VkExtent2D sext = { s->pw, s->ph };
+        if (fxaa_on() && pp_target(&aa, s->pw, s->ph, 0) &&
+            pp_pass(PP_FXAA, s->view, s->pw, s->ph, aa.image, aa.view, PP_FMT, sext,
+                    0, 0, (int)s->pw, (int)s->ph, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT))
+            src = aa.view;
+        if (pp_target(&up, ext.width, ext.height, 0) &&
+            pp_pass(PP_EASU, src, s->pw, s->ph, up.image, up.view, PP_FMT, ext,
+                    dx, dy, dw, dh, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT) &&
+            pp_pass(PP_RCAS, up.view, ext.width, ext.height, dst, dview, fmt, ext,
+                    dx, dy, dw, dh, final, final_stage))
+            return 1;
+    }
+    if (fxaa_on())
+        return pp_pass(PP_FXAA, s->view, s->pw, s->ph, dst, dview, fmt, ext,
+                       dx, dy, dw, dh, final, final_stage);
+    return 0;
+}
+
 /* RECOMP_GL_DUMP while headless: the FXAA'd frame too, at the surface's
  * size (<prefix>NNNNN_fxaa.bmp), to check the pass without a window. */
 static void dump_fxaa(VkSurf *s, const char *path)
 {
     static VkSurf t;
-    if (t.image && (t.pw != s->pw || t.ph != s->ph)) {
-        garbage_add(t.image, t.view, t.mem);
-        memset(&t, 0, sizeof t);
-    }
-    if (!t.image) {
-        t.pw = s->pw; t.ph = s->ph;
-        if (!make_image(t.pw, t.ph, VK_FORMAT_B8G8R8A8_UNORM,
-                        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                        VK_IMAGE_ASPECT_COLOR_BIT, &t.image, &t.view, &t.mem)) {
-            memset(&t, 0, sizeof t);
-            return;
-        }
-    }
-    {
+    if (pp_target(&t, s->pw, s->ph, VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
         VkExtent2D ext = { t.pw, t.ph };
-        if (present_fxaa(s, t.image, t.view, VK_FORMAT_B8G8R8A8_UNORM, ext, 0, 0,
-                         (int)t.pw, (int)t.ph, VK_IMAGE_LAYOUT_GENERAL,
-                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT))
+        if (pp_pass(PP_FXAA, s->view, s->pw, s->ph, t.image, t.view, PP_FMT, ext, 0, 0,
+                    (int)t.pw, (int)t.ph, VK_IMAGE_LAYOUT_GENERAL,
+                    VK_PIPELINE_STAGE_ALL_COMMANDS_BIT))
+            dump_surface(&t, path);
+    }
+}
+
+static void present_rect(VkSurf *s, float ww, float wh, int *dx, int *dy, int *dw, int *dh);
+
+/* RECOMP_VK_DUMP_PRESENT=<w>x<h> while headless: the frame as it would be
+ * presented on a w x h screen (fill, FXAA, FSR), as
+ * <prefix>NNNNN_present.bmp -- the Steam Deck's 1280x800 without one. */
+static void dump_present(VkSurf *s, const char *path, uint32_t w, uint32_t h)
+{
+    static VkSurf t;
+    int dx, dy, dw, dh;
+    if (!pp_target(&t, w, h, VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
+        return;
+    present_rect(s, (float)w, (float)h, &dx, &dy, &dw, &dh);
+    {
+        VkExtent2D ext = { w, h };
+        if (present_picture(s, t.image, t.view, PP_FMT, ext, dx, dy, dw, dh,
+                            VK_IMAGE_LAYOUT_GENERAL, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT))
             dump_surface(&t, path);
     }
 }
@@ -4314,6 +4558,15 @@ static void vk_flip(void)
             barrier_all();
             dump_fxaa(s, path);
         }
+        if (s_headless) {
+            const char *e = getenv("RECOMP_VK_DUMP_PRESENT");
+            unsigned pw, ph;
+            if (e && sscanf(e, "%ux%u", &pw, &ph) == 2 && pw && ph && pw <= 8192 && ph <= 8192) {
+                snprintf(path, sizeof path, "%s%05u_present.bmp", dump_prefix, s_frame);
+                barrier_all();
+                dump_present(s, path, pw, ph);
+            }
+        }
     }
     barrier_all();
 
@@ -4333,31 +4586,13 @@ static void vk_flip(void)
             VkClearColorValue black = { { 0, 0, 0, 1 } };
             int dw = 0, dh = 0, dx = 0, dy = 0;
             have_image = 1;
-            if (s && s_drew_any) {
-                /* The logical aspect (16:9 for a widescreen title),
-                 * letterboxed. Rows are top-first on both sides. */
-                float lw = (float)s->w / (float)s->aa_sx, lh = (float)s->h / (float)s->aa_sy;
-                float ww = (float)s_sc_extent.width, wh = (float)s_sc_extent.height, scale;
-                if (xbox_video_widescreen() && lw < lh * 1.5f)
-                    lw = lh * 16.0f / 9.0f;
-                scale = ww / lw < wh / lh ? ww / lw : wh / lh;
-                /* RECOMP_PRESENT_FILL=1 (Steam Deck default): a screen
-                 * narrower than the picture (16:9 on 16:10) is filled to
-                 * its height and the sides are cut instead of bars above
-                 * and below. Never past 4:3, where the title keeps its HUD. */
-                if (present_fill() && ww / lw < wh / lh) {
-                    float fill = wh / lh;
-                    if (lw * fill > ww * (lw / lh) / (4.0f / 3.0f))
-                        fill = ww * (lw / lh) / (4.0f / 3.0f) / lw;
-                    scale = fill;
-                }
-                dw = (int)(lw * scale); dh = (int)(lh * scale);
-                dx = ((int)ww - dw) / 2; dy = ((int)wh - dh) / 2;
-            }
-            if (dw > 0 && dh > 0 && fxaa_on()
-                && present_fxaa(s, dst, s_sc_views[idx], s_sc_format, s_sc_extent, dx, dy, dw, dh,
-                                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT))
+            if (s && s_drew_any)
+                present_rect(s, (float)s_sc_extent.width, (float)s_sc_extent.height,
+                             &dx, &dy, &dw, &dh);
+            if (dw > 0 && dh > 0
+                && present_picture(s, dst, s_sc_views[idx], s_sc_format, s_sc_extent, dx, dy, dw, dh,
+                                   VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                                   VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT))
                 goto presented;
             b.srcAccessMask = 0;
             b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;

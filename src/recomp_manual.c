@@ -771,11 +771,61 @@ __attribute__((noinline, cold)) static void ftol2_slow(void)
     esp += 4;
 }
 
+/* ── Widescreen aspect other than 16:9 (NFSU2_ASPECT, main.c) ──
+ *
+ * NFSU2's 16:9 mode renders an anamorphic 640x480 picture the TV stretches.
+ * The view's projection (sub_000A33F0) takes the camera's horizontal field
+ * of view, a 16-bit angle, and makes the vertical one fov x aspect, with
+ * aspect = 0.5625 in widescreen (0.75 in 4:3; x0.5 per split-screen view,
+ * x[0x34A978] for some camera kinds; 0.6 flat for kinds 9/10, the
+ * reflection views), then cot() of each half angle, converted through
+ * _ftol2 -- the vertical one returns to 0x000A353F, with the aspect still
+ * in [ebp+0xC]. Scaling that argument by (16/9) / a keeps the 16:9 width of
+ * view and adds the rows a taller screen has (16:10 on the Steam Deck:
+ * x1.111), instead of cutting the sides off a 16:9 picture. The renderer
+ * then stretches the 640x480 to a, not 16:9 (nv2a_vk_wide_aspect).
+ *
+ * Two screen-space scales follow the same width: 576 / 853 in sub_000AE590
+ * (0x3996AC = 853, the 16:9 width at 480 rows) and 0.675264 = 576 / 853 in
+ * sub_001C1A50 (0x35CA44); each constant is read only there. The 2D front
+ * end and HUD are laid out for 16:9 and come out (16/9)/a narrower.
+ * movie_crop.c fits the movies to a. */
+float nfsu2_wide_aspect = 16.0f / 9.0f;
+static double s_aspect_k;               /* 0 = 16:9; else (16/9) / aspect */
+
+void nfsu2_aspect_init(float a)
+{
+    float *w = (float *)XBOX_PTR(0x003996ACu), *s = (float *)XBOX_PTR(0x0035CA44u);
+
+    if (!(a >= 1.4f && a <= 16.0f / 9.0f) || fabsf(a - 16.0f / 9.0f) < 0.001f)
+        return;
+    if (*w != 853.0f || fabsf(*s - 0.675264f) > 1e-5f) {
+        fprintf(stderr, "[aspect] unexpected constants (%g, %g); staying 16:9\n", *w, *s);
+        return;
+    }
+    nfsu2_wide_aspect = a;
+    s_aspect_k = (16.0 / 9.0) / a;
+    *w = 480.0f * a;
+    *s = 576.0f / (480.0f * a);
+    fprintf(stderr, "[aspect] widescreen picture %.3f:1 (16:9 width, %.0f%% taller view)\n",
+            a, (s_aspect_k - 1.0) * 100.0);
+}
+
+__attribute__((noinline, cold)) static void aspect_fix(void)
+{
+    if (MEM32(esp) != 0x000A353Fu || !(MEM8(0x003EA5DCu) & 1) ||
+        MEM32(g_ebp + 0xCu) == 0x3F19A956u)     /* not widescreen; reflection views */
+        return;
+    g_fp_stack[g_fp_top & 7] *= s_aspect_k;
+}
+
 inline void sub_002A68EC(void)
 {
     uint32_t a, d, c, frame;
     int top;
 
+    if (__builtin_expect(s_aspect_k != 0.0, 0))
+        aspect_fix();                   /* the projection's vertical angle */
     if (__builtin_expect(s_ftol_mode != 1, 0)) {
         ftol2_slow();                   /* first call, lifted or check mode */
         return;
@@ -1814,14 +1864,16 @@ void sub_0033518D(void)
  * still decides, and the row shows the nearest step.
  *
  * Picture rows (Vulkan build only; renderer: nv2a_vk.c): Anti-Aliasing =
- * FXAA in the present pass (nv2a_vk_fxaa); Anisotropic = Off/2x/4x/8x/16x
+ * FXAA in the present pass (nv2a_vk_fxaa); Upscaling = Off/FSR, AMD FSR 1
+ * whenever the picture is shown larger than it is rendered (nv2a_vk_fsr;
+ * labels "Animated Texture"/"Fog", PC-only); Anisotropic = Off/2x/4x/8x/16x
  * on the title's mipmapped textures (nv2a_vk_aniso); Square Pixels = in
  * 16:9, 4/3 more columns on surfaces without horizontal AA (races 1280x720
  * at 1.5x instead of 960x720; nv2a_vk_square, applied at the next flip).
  * The renderer's env switches still force each one off.
  *
  * Kept in nfsu2x_options.txt (sdmc:/switch/nfsu2x/ on the Switch, the
- * working directory elsewhere; reflections=, scale=, fxaa=, aniso=,
+ * working directory elsewhere; reflections=, scale=, fxaa=, fsr=, aniso=,
  * square=), not in the game profile; loaded at boot
  * (nfsu2_options_load, main.c). RECOMP_VK_CUBE=0 still forces the
  * reflections off in the renderer.
@@ -1854,6 +1906,7 @@ void sub_0033518D(void)
 extern volatile int nv2a_vk_cube_maps;
 extern volatile int nv2a_vk_scale_pct;
 extern volatile int nv2a_vk_fxaa;
+extern volatile int nv2a_vk_fsr;
 extern volatile int nv2a_vk_aniso;
 extern volatile int nv2a_vk_square;
 #endif
@@ -1884,6 +1937,7 @@ static int s_refl = 1;                  /* 0 off, 1 on */
 static int s_scale_idx = 1;             /* into s_scale_pct: 1.5x */
 static int s_scale_saved;               /* nfsu2x_options.txt had scale= */
 static int s_fxaa = 1;                  /* 0 off, 1 on */
+static int s_fsr = 1;                   /* 0 off, 1 FSR 1 */
 static int s_aniso_idx = 4;             /* into s_aniso_lvl: 16x */
 static int s_square = 1;                /* 0 off, 1 on */
 static int s_vib_idx = 10;              /* vibration in 10% steps: 100% */
@@ -1920,6 +1974,7 @@ static void scale_changed(void)
 static void picture_changed(void)
 {
     nv2a_vk_fxaa = s_fxaa;
+    nv2a_vk_fsr = s_fsr;
     nv2a_vk_aniso = s_aniso_lvl[s_aniso_idx];
     nv2a_vk_square = s_square;
 }
@@ -1929,6 +1984,7 @@ static const uint32_t s_refl_texts[] = { 0x0000CCFAu, 0x0000063Cu };    /* Off, 
 static const uint32_t s_scale_texts[] = {
     0x2A2A4AB3u, 0x822E4E9Bu, 0xB55E7665u, 0xD3588630u,                 /* 1x .. 2.5x */
 };
+static const uint32_t s_fsr_texts[] = { 0x0000CCFAu, 0x95B8F38Du };     /* Off, FSR */
 static const uint32_t s_aniso_texts[] = {
     0x0000CCFAu, 0xB55E7665u, 0xA7A683ACu, 0x6F2C7417u, 0x62925361u,    /* Off, 2x .. 16x */
 };
@@ -1942,6 +1998,7 @@ static OptRow s_rows[] = {
 #ifdef NFSU2_VULKAN
     { 0x4AC50BCFu, s_scale_texts, 4, &s_scale_idx, scale_changed, 0, 0 }, /* Resolution Scale */
     { 0x4CD775ACu, s_refl_texts, 2, &s_fxaa, picture_changed, 0, 0 },  /* Anti-Aliasing */
+    { 0xFD93D884u, s_fsr_texts, 2, &s_fsr, picture_changed, 0, 0 },    /* Upscaling */
     { 0x4E57D355u, s_aniso_texts, 5, &s_aniso_idx, picture_changed, 0, 0 }, /* Anisotropic */
     { 0xA9C27DFDu, s_refl_texts, 2, &s_square, picture_changed, 0, 0 }, /* Square Pixels */
 #endif
@@ -1953,10 +2010,10 @@ static void options_log(void)
 {
 #ifdef NFSU2_VULKAN
     fprintf(stderr, "[options] car reflections %s, resolution scale %d%%%s, anti-aliasing %s,"
-            " anisotropic %dx, square pixels %s, vibration %d%%\n",
+            " upscaling %s, anisotropic %dx, square pixels %s, vibration %d%%\n",
             s_refl ? "on" : "off", s_scale_pct[s_scale_idx],
             nv2a_vk_scale_pct ? "" : " (RECOMP_GL_SCALE)", s_fxaa ? "on" : "off",
-            s_aniso_lvl[s_aniso_idx], s_square ? "on" : "off", s_vib_idx * 10);
+            s_fsr ? "FSR" : "off", s_aniso_lvl[s_aniso_idx], s_square ? "on" : "off", s_vib_idx * 10);
 #else
     fprintf(stderr, "[options] car reflections %s, vibration %d%%\n",
             s_refl ? "on" : "off", s_vib_idx * 10);
@@ -1983,6 +2040,8 @@ void nfsu2_options_load(void)
                 s_refl = line[12] != '0';
             else if (!strncmp(line, "fxaa=", 5))
                 s_fxaa = line[5] != '0';
+            else if (!strncmp(line, "fsr=", 4))
+                s_fsr = line[4] != '0';
             else if (!strncmp(line, "vibration=", 10)) {
                 int v = atoi(line + 10);
                 s_vib_idx = v < 0 ? 0 : v > 100 ? 10 : (v + 5) / 10;
@@ -2040,7 +2099,8 @@ static void options_save(void)
     if (s_scale_saved)
         fprintf(f, "scale=%d\n", s_scale_pct[s_scale_idx]);
 #ifdef NFSU2_VULKAN
-    fprintf(f, "fxaa=%d\naniso=%d\nsquare=%d\n", s_fxaa, s_aniso_lvl[s_aniso_idx], s_square);
+    fprintf(f, "fxaa=%d\nfsr=%d\naniso=%d\nsquare=%d\n", s_fxaa, s_fsr,
+            s_aniso_lvl[s_aniso_idx], s_square);
 #endif
     for (i = 0; i < N_VOLS; i++)
         if (s_vol_have[i])

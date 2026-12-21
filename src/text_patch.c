@@ -46,6 +46,8 @@ static const struct { uint32_t hash; const char *text; } s_always[] = {
     { 0xA7A683ACu, "4x" },                       /* "Car Shadow" */
     { 0x6F2C7417u, "8x" },                       /* "Light Trails" */
     { 0x62925361u, "16x" },                      /* "Light Glow" */
+    { 0xFD93D884u, "Upscaling" },                /* "Animated Texture" */
+    { 0x95B8F38Du, "FSR" },                      /* "Fog" */
     /* Options -> Gameplay row */
     { 0x5CF08EB7u, "Vibration" },                /* "Keyboard Configuration" */
     { 0x06CC3750u, "10%" },                      /* "Crowds" */

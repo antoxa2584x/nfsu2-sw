@@ -244,6 +244,10 @@ void nfsu2_deck_boot(void)
     /* 16:9 on the 1280x800 screen: full height, sides cut (inside the 4:3
      * area the HUD keeps to), no bars above and below. */
     setenv("RECOMP_PRESENT_FILL", "1", 0);
+    /* Better than cutting: the 16:9 width of view with more rows above and
+     * below, presented at 16:10 (main.c / recomp_manual.c). NFSU2_ASPECT=16:9
+     * goes back to the filled-and-cut 16:9 picture. */
+    setenv("NFSU2_ASPECT", "16:10", 0);
     /* 2.5x: the 640x480 title at 1600x1200 (square pixels: 2133x1200),
      * supersampled down to the screen. Options -> Video -> Resolution Scale
      * still overrides it once changed (saved as scale=). */

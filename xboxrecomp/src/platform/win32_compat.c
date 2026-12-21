@@ -216,11 +216,35 @@ BOOL InitOnceExecuteOnce(PINIT_ONCE once, PINIT_ONCE_FN fn, PVOID param, PVOID *
 /* Forward decl; the definition lives further down with the wait helpers. */
 static void deadline_from_ms(DWORD ms, struct timespec *ts);
 
+/* Timed waits run on the monotonic clock where pthreads allow it (Linux).
+ * On the wall clock, a step back -- NTP, or the clock resync after a Steam
+ * Deck resumes from sleep -- stretched every pending 1 ms wait by the
+ * step: the executor, the APU and the guest's timers stalled that long.
+ * The monotonic clock never steps and does not count suspended time. */
+#if defined(__linux__)
+#define W32_WAIT_CLOCK CLOCK_MONOTONIC
+#else
+#define W32_WAIT_CLOCK CLOCK_REALTIME
+#endif
+
+static void w32_cond_init(pthread_cond_t *c)
+{
+#if defined(__linux__)
+    pthread_condattr_t a;
+    pthread_condattr_init(&a);
+    pthread_condattr_setclock(&a, W32_WAIT_CLOCK);
+    pthread_cond_init(c, &a);
+    pthread_condattr_destroy(&a);
+#else
+    pthread_cond_init(c, NULL);
+#endif
+}
+
 static void cv_lazy_init(PCONDITION_VARIABLE cv)
 {
     if (!cv->Ptr) {
         pthread_cond_t *c = (pthread_cond_t *)malloc(sizeof(pthread_cond_t));
-        pthread_cond_init(c, NULL);
+        w32_cond_init(c);
         /* Race window OK for typical Win32 usage (the CS is held). */
         cv->Ptr = c;
     }
@@ -437,8 +461,8 @@ static w32_object *obj_alloc(w32_kind kind)
     o->kind     = kind;
     o->refcount = 1;
     pthread_mutex_init(&o->lock, NULL);
-    pthread_cond_init(&o->cond, NULL);
-    pthread_cond_init(&o->gate, NULL);
+    w32_cond_init(&o->cond);
+    w32_cond_init(&o->gate);
     reg_add(o);
     return o;
 }
@@ -518,7 +542,7 @@ BOOL DuplicateHandle(HANDLE srcProc, HANDLE src, HANDLE dstProc, PHANDLE dst,
 /* ---- deadline helper -------------------------------------------------- */
 static void deadline_from_ms(DWORD ms, struct timespec *ts)
 {
-    clock_gettime(CLOCK_REALTIME, ts);
+    clock_gettime(W32_WAIT_CLOCK, ts);
     ts->tv_sec  += ms / 1000;
     ts->tv_nsec += (long)(ms % 1000) * 1000000L;
     if (ts->tv_nsec >= 1000000000L) { ts->tv_sec++; ts->tv_nsec -= 1000000000L; }
@@ -558,7 +582,7 @@ static int waitable_due(w32_object *o)
     struct timespec now;
     if (o->waitable_triggered) return 1;
     if (!o->waitable_armed) return 0;
-    clock_gettime(CLOCK_REALTIME, &now);
+    clock_gettime(W32_WAIT_CLOCK, &now);
     if (timespec_before(&now, &o->waitable_due_time)) return 0;
     o->waitable_triggered = 1;
     return 1;
@@ -682,7 +706,7 @@ DWORD WaitForMultipleObjectsEx(DWORD count, const HANDLE *handles, BOOL waitAll,
 
         if (timed) {
             struct timespec now;
-            clock_gettime(CLOCK_REALTIME, &now);
+            clock_gettime(W32_WAIT_CLOCK, &now);
             if (now.tv_sec > ts.tv_sec ||
                 (now.tv_sec == ts.tv_sec && now.tv_nsec >= ts.tv_nsec))
                 return WAIT_TIMEOUT;
@@ -1396,7 +1420,7 @@ BOOL SetWaitableTimer(HANDLE h, const LARGE_INTEGER *dueTime, LONG period,
      * FILETIME. ponytail: period is ignored -- one-shot only, revisit if a
      * title actually arms a repeating timer. */
     if (dueTime->QuadPart <= 0) {
-        clock_gettime(CLOCK_REALTIME, &o->waitable_due_time);
+        clock_gettime(W32_WAIT_CLOCK, &o->waitable_due_time);
         LONGLONG ns = -dueTime->QuadPart * 100LL;
         o->waitable_due_time.tv_sec  += (time_t)(ns / 1000000000LL);
         o->waitable_due_time.tv_nsec += (long)(ns % 1000000000LL);
@@ -1409,6 +1433,20 @@ BOOL SetWaitableTimer(HANDLE h, const LARGE_INTEGER *dueTime, LONG period,
         LONGLONG unix100ns = dueTime->QuadPart - 116444736000000000LL;
         o->waitable_due_time.tv_sec  = (time_t)(unix100ns / 10000000LL);
         o->waitable_due_time.tv_nsec = (long)((unix100ns % 10000000LL) * 100LL);
+#if defined(__linux__)
+        {   /* wall-clock due time -> the same distance from now on the wait clock */
+            struct timespec wall, now;
+            long long ns;
+            clock_gettime(CLOCK_REALTIME, &wall);
+            clock_gettime(W32_WAIT_CLOCK, &now);
+            ns = (long long)(o->waitable_due_time.tv_sec - wall.tv_sec) * 1000000000LL
+               + (o->waitable_due_time.tv_nsec - wall.tv_nsec);
+            if (ns < 0) ns = 0;
+            ns += now.tv_nsec;
+            o->waitable_due_time.tv_sec  = now.tv_sec + (time_t)(ns / 1000000000LL);
+            o->waitable_due_time.tv_nsec = (long)(ns % 1000000000LL);
+        }
+#endif
     }
     (void)period;
     o->waitable_armed = 1;

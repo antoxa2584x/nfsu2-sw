@@ -577,7 +577,37 @@ The toolkit is vendored in `xboxrecomp/`; the default for `XBOXRECOMP_DIR`.
   far plane 10000 (immediate). Reflection far planes 0x39CE0C/10/14 (32/350/
   60, sub_000AEA90) left alone. Car pool fixed: traffic sparser with k.
   Helper scripts: /root/nfsu2x/tdraw/.
-- Not tested on a Deck yet.
+- **16:10 picture (NFSU2_ASPECT, Deck default 16:10, v0.6.0, Vulkan only):**
+  sub_000A33F0 builds the projection from the camera's horizontal fov
+  (16-bit angle): vertical angle = fov x aspect, aspect 0.5625 widescreen
+  (0.75 4:3, x0.5 split screen, 0.6 flat = 0x3F19A956 for camera kinds
+  9/10 = reflections), each half angle through _ftol2. The native _ftol2
+  (recomp_manual.c) scales its argument by (16/9)/a when the return address
+  is 0x000A353F (lifted calls push it; aspect still in [ebp+0xC]) -> 16:9
+  width of view + 11% rows, instead of PRESENT_FILL cutting the sides (same
+  view, fewer pixels shown). 2D scales 0x3996AC (853 = 480 x 16/9) and
+  0x35CA44 (576/853), each read once (sub_000AE590, sub_001C1A50), set for
+  a: HUD and front end stay in proportion (title screen identical to the
+  16:9 fill). Renderer: `nv2a_vk_wide_aspect` (present rect, square pixels
+  x 0.75a); movie_crop.c y scale a/1.2. Lavapipe race frames checked.
+- **FSR 1 (v0.6.0, nv2a_vk.c present_picture):** when the picture is shown
+  larger than stored (dh > ph: Deck 1x/1.5x, not 2x/2.5x): FXAA at the
+  surface size (if on) -> EASU into a screen-sized image -> RCAS onto the
+  swapchain (ffx_fsr1.h FP32 port, texel fetches). Options -> Video ->
+  Upscaling Off/FSR (fsr=; labels "Animated Texture"/"Fog" in s_always),
+  RECOMP_VK_FSR=0, RECOMP_VK_FSR_SHARP (stops, 0.25). On the Deck 1.5x+FSR
+  looks sharper than 2x (downscales are bilinear in the FXAA pass, no
+  sharpening). RECOMP_VK_DUMP_PRESENT=<w>x<h> (headless) dumps the frame as
+  presented on a w x h screen.
+- **Suspend/resume:** guest clocks are CLOCK_MONOTONIC (QPC, tick count,
+  vblank, APU), which stops while suspended -- no catch-up storm. Timed
+  waits in win32_compat.c and the 1 ms hardware-poll naps used REALTIME
+  deadlines; a wall-clock step back after resume (NTP) stretched them, now
+  monotonic condvars on Linux. SDL audio: a device found stopped (checked
+  every 256 blocks) is reopened (`[AUDIO] device stopped; reopened`).
+  Real suspend not yet tested.
+- Lavapipe race frames show blocky light squares at 16:9 and 16:10 alike.
+- First Deck test (2026-12-21, v0.6.0 candidate): runs; 1.5x + FSR liked.
 
 ## Audio (host output)
 
