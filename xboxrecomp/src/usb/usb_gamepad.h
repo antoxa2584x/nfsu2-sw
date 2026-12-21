@@ -52,6 +52,11 @@ void usb_gamepad_output(int dev, const uint8_t *data, int len);
  * next report (it resends them while a motor runs). */
 extern volatile int usb_gamepad_rumble_pct;
 
+/* The right stick of each pad's last input report (x, y; XInput signs,
+ * y > 0 = up), for game ports that read it outside the title (camera
+ * look). Zero while the host pad is absent. */
+extern volatile int16_t usb_gamepad_rstick[USB_GAMEPADS][2];
+
 /* The address the host assigned with SET_ADDRESS, 0 until it does. */
 uint8_t usb_gamepad_address(int dev);
 

@@ -2379,6 +2379,158 @@ void recomp_icall_not_code_log(uint32_t va)
     fflush(stderr);
 }
 
+/* ── Camera look with the right stick (sub_00099AA0) ─────────
+ *
+ * The Xbox game has no free look. The driving camera (CubicCameraMover:
+ * ctor sub_0005F000, vtable 0x344880, update sub_00060CA0; bumper, hood
+ * and chase views alike) builds its view once a frame with
+ * sub_00099AA0(out, eye, target, up), a cdecl look-at matrix, from
+ * 0x00061226 (returns to 0x0006122B) with edi = the mover; the mover's
+ * +0x10 is its view (1 = player 1, 2 = player 2 in split screen). Other
+ * movers (replay, garage, NIS, mirror) are left alone.
+ *
+ * The stick points the view: up = ahead (unchanged), right = look right,
+ * down = look back; released, the camera swings back. The turn eases in
+ * and out (NFSU2_LOOK_MS, default 90 ms to ~63%). In chase views (POV 0,
+ * eye ~6 m from the target, which sits on the car) the eye orbits the
+ * target, circling the car; in bumper/hood views (POV 2, target ~1 m
+ * ahead; White cycles them) the target turns round the eye. The vectors
+ * are rewritten in place, so the rest of the update (the listener, the
+ * camera's position) sees the turned camera. NFSU2_FREE_LOOK=0 off (some alternate controller
+ * layouts use the right stick for the throttle or gears);
+ * NFSU2_LOOK_TEST=<x>,<y> holds the stick there (scripted Linux tests);
+ * NFSU2_LOOK_TRACE=1 logs the vectors once a second. */
+extern void sub_00099AA0_gen(void);
+extern volatile int16_t usb_gamepad_rstick[2][2];   /* usb_gamepad.c: x, y per pad */
+#include <time.h>
+
+static struct {
+    int on, trace, test, tx, ty;
+    float tau;
+} s_look = { -1 };
+
+static void look_init(void)
+{
+    const char *e = getenv("NFSU2_FREE_LOOK");
+    s_look.on = !(e && *e == '0');
+    e = getenv("NFSU2_LOOK_TRACE");
+    s_look.trace = e && *e && *e != '0';
+    e = getenv("NFSU2_LOOK_TEST");
+    s_look.test = e && sscanf(e, "%d,%d", &s_look.tx, &s_look.ty) == 2;
+    e = getenv("NFSU2_LOOK_MS");
+    s_look.tau = (e && atoi(e) > 0 ? atoi(e) : 90) / 1000.0f;
+    fprintf(stderr, "[look] right-stick camera look %s\n",
+            s_look.on ? "on (NFSU2_FREE_LOOK=0 off)" : "off");
+}
+
+static double look_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+/* v turned by a (radians) about the unit axis u (Rodrigues). */
+static void look_rotate(float v[3], const float u[3], float a)
+{
+    float c = cosf(a), s = sinf(a);
+    float d = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    float x[3] = { u[1] * v[2] - u[2] * v[1],
+                   u[2] * v[0] - u[0] * v[2],
+                   u[0] * v[1] - u[1] * v[0] };
+    int i;
+    for (i = 0; i < 3; i++)
+        v[i] = v[i] * c + x[i] * s + u[i] * d * (1.0f - c);
+}
+
+void sub_00099AA0(void)
+{
+    static float yaw[2];
+    static double last[2];
+    uint32_t peye, ptgt, pup, view;
+    float eye[3], tgt[3], up[3], off[3], len, target = 0.0f, diff, k;
+    double now;
+    int pad, x, y, i;
+
+    if (MEM32(esp) != 0x0006122Bu) {
+        sub_00099AA0_gen();
+        return;
+    }
+    if (s_look.on < 0)
+        look_init();
+    view = MEM32(edi + 0x10);
+    pad = view == 2 ? 1 : 0;
+    if (!s_look.on) {
+        sub_00099AA0_gen();
+        return;
+    }
+    peye = MEM32(esp + 8);
+    ptgt = MEM32(esp + 12);
+    pup = MEM32(esp + 16);
+
+    /* Stick direction -> target yaw; zero inside the dead zone. */
+    x = s_look.test ? s_look.tx : usb_gamepad_rstick[pad][0];
+    y = s_look.test ? s_look.ty : usb_gamepad_rstick[pad][1];
+    if ((float)x * x + (float)y * y > 9000.0f * 9000.0f)
+        target = atan2f((float)x, (float)y);
+
+    /* Ease toward it the short way round (down = +-180 degrees alike). */
+    now = look_now();
+    k = (float)(now - last[pad]);
+    last[pad] = now;
+    if (k < 0.0f || k > 0.1f)
+        k = 0.1f;
+    k = 1.0f - expf(-k / s_look.tau);
+    diff = target - yaw[pad];
+    while (diff > (float)M_PI) diff -= 2.0f * (float)M_PI;
+    while (diff < -(float)M_PI) diff += 2.0f * (float)M_PI;
+    yaw[pad] += diff * k;
+    if (yaw[pad] > (float)M_PI) yaw[pad] -= 2.0f * (float)M_PI;
+    if (yaw[pad] < -(float)M_PI) yaw[pad] += 2.0f * (float)M_PI;
+    if (target == 0.0f && fabsf(yaw[pad]) < 1e-3f)
+        yaw[pad] = 0.0f;
+
+    for (i = 0; i < 3; i++) {
+        eye[i] = MEMF(peye + 4u * i);
+        tgt[i] = MEMF(ptgt + 4u * i);
+        up[i] = MEMF(pup + 4u * i);
+    }
+    if (s_look.trace) {
+        static double told[2];
+        if (now - told[pad] > 1.0) {
+            told[pad] = now;
+            fprintf(stderr, "[look] view %u pov %u/%u yaw %.1f eye %.2f %.2f %.2f "
+                    "target %.2f %.2f %.2f up %.2f %.2f %.2f\n", view,
+                    MEM32(edi + 0x48), MEM32(edi + 0x4C), yaw[pad] * 57.29578f,
+                    eye[0], eye[1], eye[2], tgt[0], tgt[1], tgt[2], up[0], up[1], up[2]);
+        }
+    }
+    len = sqrtf(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]);
+    if (yaw[pad] != 0.0f && len > 1e-6f) {
+        float d2;
+        for (i = 0; i < 3; i++) {
+            up[i] /= len;
+            off[i] = eye[i] - tgt[i];
+        }
+        d2 = off[0] * off[0] + off[1] * off[1] + off[2] * off[2];
+        /* Looking right = the eye swings left of the target: -yaw about
+         * up (checked on frames: the car's left side, front to the left). */
+        look_rotate(off, up, -yaw[pad]);
+        if (d2 > 2.5f * 2.5f) {
+            for (i = 0; i < 3; i++)
+                MEMF(peye + 4u * i) = tgt[i] + off[i];
+        } else {
+            /* Bumper/hood views look at a point ~1 m ahead: orbiting it
+             * would move the eye off the car, so turn the head instead --
+             * the target goes round the eye, the same turn the other way
+             * round. */
+            for (i = 0; i < 3; i++)
+                MEMF(ptgt + 4u * i) = eye[i] - off[i];
+        }
+    }
+    sub_00099AA0_gen();
+}
+
 /* ── Untranslated instructions ───────────────────────────────────────────
  *
  * The lifter emits RECOMP_UNIMPL(text, va) at every instruction it has no

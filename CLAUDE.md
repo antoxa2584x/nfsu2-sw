@@ -279,6 +279,16 @@ The toolkit is vendored in `xboxrecomp/`; the default for `XBOXRECOMP_DIR`.
   `[options] volumes ... (restored)`. Linux path to Audio: Main Menu right
   x6 -> a -> a; Profile Manager is left of Options (Save = right x2, two
   Yes/No boxes that default to No).
+- **Right-stick camera look (2026-12-21, recomp_manual.c sub_00099AA0
+  wrapper):** the driving camera (CubicCameraMover, ctor sub_0005F000,
+  vtable 0x344880, update sub_00060CA0) calls the look-at builder
+  sub_00099AA0(out, eye, target, up) from 0x61226 (edi = mover, +0x10 =
+  view 1/2 -> pad 0/1, +0x4C = POV: 0 chase, 2 bumper; White cycles).
+  Stick direction = look direction (down = back), eased, springs back;
+  chase orbits the target, bumper/hood (eye-target < 2.5) turns the head.
+  Right stick from `usb_gamepad_rstick` (usb_gamepad.c). NFSU2_FREE_LOOK=0
+  off (alternate pad layouts put throttle/gears on the right stick),
+  NFSU2_LOOK_MS ease, NFSU2_LOOK_TEST=x,y (scripted), NFSU2_LOOK_TRACE=1.
 - Buttons map by label (Switch A = Xbox A); `RECOMP_PAD_LAYOUT=position`
   swaps to Xbox positions. Y opens the in-game Help box, closed with B.
 
