@@ -379,7 +379,7 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
         pState->Gamepad.sThumbRY = th[3];
         return ERROR_SUCCESS;
     }
-#endif
+#else
 
     /* Nothing calls xbox_InputInit on the desktop: the first poll (the USB
      * pad's report, OHCI thread) starts SDL's controller subsystem. */
@@ -456,6 +456,7 @@ DWORD xbox_InputGetState(DWORD dwPort, XBOX_INPUT_STATE *pState)
         (SHORT)(-1 - SDL_GameControllerGetAxis(c, SDL_CONTROLLER_AXIS_RIGHTY));
 
     return ERROR_SUCCESS;
+#endif
 }
 
 DWORD xbox_InputSetState(DWORD dwPort, const XBOX_VIBRATION *pVibration)
