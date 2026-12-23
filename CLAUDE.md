@@ -606,7 +606,111 @@ The toolkit is vendored in `xboxrecomp/`; the default for `XBOXRECOMP_DIR`.
   monotonic condvars on Linux. SDL audio: a device found stopped (checked
   every 256 blocks) is reopened (`[AUDIO] device stopped; reopened`).
   Real suspend not yet tested.
+- **Per-pixel car lighting (nv2a_vk.c ppl_*, RECOMP_VK_PIXEL_LIGHT=1, Deck
+  only via steamdeck.c):** car paint = vertex program 49D9ED90A6DB68FF (v0 pos, v1 uv, v2
+  normal; c141 eye in object space, c147-c156 a quadratic environment-light
+  function evaluated for N -> diffuse oD0 and for the reflection vector ->
+  specular oD1 (power c125.w), oT1 = reflection via c104-106 for the cube,
+  oT2 Fresnel; c162 = 0/scale/clamp/2). For programs whose combiner samples
+  a cube, read v2 and nothing past v2, the VS also passes v0/v1/v2/nv2a_ib
+  (locations 7-10) and the FS reruns nv2a_program per pixel (renormalised
+  N) and feeds oD0/oD1/oT1/oT2 to the unchanged combiner (binding 6 now
+  visible to fragment shaders). Menu A/B: subtle (soft SH lighting), no
+  artefacts; race fine, validation clean. RECOMP_VK_SHADER_DUMP=<dir>
+  writes every program's GLSL.
+  Options -> Video -> Car Lighting Original/Per-Pixel/Enhanced
+  (`nv2a_vk_car_light`, carlight= in nfsu2x_options.txt, default 1; label
+  0x10CD6BBC "Car Lighting" is an unused string as is, values reuse "DEBUG
+  Physics/Online/Rendering"). Enhanced, car paint only (PPL_CAR, cube on
+  stage 1): Schlick: oT2 (reflection amount) x (1 + 1.5 (1-N.E)^5), and
+  cube texels above luma 0.55 add as glints after the combiner. Cube
+  programs carry the mode they were built for (prog_mode_ok) and are
+  rebuilt on a change. Menu: windshield/hood clearly glossier.
+  Lifting oT2 toward 1 instead (first try) showed road/neon on roofs and
+  what is ahead on rear fenders (Deck): the title keeps oT2 ~0 where its
+  cube lookup is wrong, so Enhanced only scales it.
+- **16-bit render targets (RECOMP_VK_HIGH_PRECISION=1, Deck only via steamdeck.c):**
+  every surface is R16G16B16A16_UNORM when it can blend/filter/blit (same
+  0..1 clamping as the console's 8-bit, not float), pipelines' colour format
+  s_surf_fmt, the present chain's images too; FXAA/RCAS dither (interleaved
+  gradient noise, 1/255) into an 8-bit target. dump_surface blits 16-bit
+  surfaces to 8-bit first. Lavapipe: race/menu fine, validation clean;
+  gradients (lamp cone, smoke) slightly smoother.
+- **Neon (2026-12-21, investigation):** garage Car Select with game_neon
+  (pad: starts, 80s a, 95s left, 100s a, 112s a, 124s/129s right, 135s a;
+  RECOMP_GL_SCALE=1, ~150 s on lavapipe). Draw 224 of that frame = the
+  neon's floor glow: triangle fan, 8 vertices, program 91795FFD81E3A86E,
+  texture 82048500, additive (SRC_ALPHA, ONE), depth test on, into the back
+  buffer after the car; draw 221 just before it (same shape, alpha blend)
+  is likely the car shadow. The tube line under the doors is a separate
+  draw. RECOMP_VK_DRAW_LOG=<frame> lists every draw of a frame,
+  RECOMP_VK_SKIP_DRAW=<n>[,<n2>] drops draws (use RECOMP_VK_INSTANCE=0).
+  The race's dynamic cube (0x83095680 + i*0x10000) dumped: +Y = overhead
+  (ceiling), sides horizontal -- standard orientation, sampled like xemu.
+- **Neon light (nv2a_vk.c neon_*, RECOMP_VK_NEON_LIGHT=1, opt-in
+  everywhere -- the Deck default was dropped 2026-12-23 at the user's
+  request; RECOMP_VK_NEON_GAIN, default 1.5):** neon_is = program
+  NEON_VP, triangle fan of 8, additive SRC_ALPHA/ONE, depth test, no z
+  write. Each such draw (never held for instancing) queues a light
+  (neon_light -> s_neon_q), run by neon_flush before the first draw into
+  another target or without depth test, before a clear, at the flip: run
+  right after the neon draw it blinked in the open world (road/kerbs
+  around the car are drawn later, in a different order each frame). The
+  light is a full-surface pass:
+  depth (texelFetch, depth-only view; depth images get SAMPLED usage when
+  on) -> F = fan frame * M^-1 * (pixel/depth -> oPos map) computed on the
+  CPU (screen = (M v).xyz/w * c160 + c161, M = c96..c99; oPos.xy = pixel *
+  w/pw / aa, oPos.z = depth * zmax); normal from dFdx/dFdy, flipped toward
+  the eye (Mi column 2); light = neon colour (avg v1) x glow texture's
+  smallest mip, 1/(1+(d/R)^2) to the tube rectangle (0.55 of the fan's
+  half extents along the car's own axes, 0.05 x long side above the floor),
+  x soft N.L ((N.L + 0.15) / 1.15), x (1 - smoothstep(0.55, 0.85, up)):
+  nothing on the road (user's call; the title's decal lights it). R and reach from the long
+  side. A car has 3 neon fans (left, right, middle: 5.6 x 0.7 strips and a
+  5 x 3.9 one under the whole car). Additive RGB only; then s_cb_gen++ /
+  s_dyn_valid = 0 / s_desc_cb_gen = 0 (all per-cb caches re-send), full
+  barrier next pass. Deck open world: 3 lights a frame, recognised.
+  First tries: principal axis of the 8 points flipped 90 degrees on the
+  near-square middle fan (light jumped); hard N.L lit tube-shaped bars on
+  the floor; 0.85 extents put the tubes outside the body (doors washed).
+  The title's decal draw is skipped when the light is queued: the pass
+  also draws the floor glow (footprint, soft edges all round via
+  smoothstep on |P.xy|/extent, up-facing surfaces within ~0.35 of the
+  floor, neon colour x texture hue x 1.6) -- the decal texture ended
+  abruptly ("cut" look on the Deck).
+  `[VK] neon: n lights in 600 frames; other additive draws: ...` every
+  600 frames lists unrecognised additive depth-tested draws.
+  Deck feedback (2026-12-23): too dark on asphalt, and at some camera
+  angles light smeared across the road. The log had up to 4.3 lights a
+  frame (3 fans per car): the fans are also drawn into the 320x240 road
+  reflection, and a light there came back on the wet road. Now only
+  targets >= 640x480 get the light (small ones keep the title's decal,
+  counted in the stats line); normals from the neighbour texel nearer in
+  depth per axis (quad derivatives mixed car and road at edges); floor
+  glow wider (smoothstep 0.4..1, not squared) and stronger,
+  RECOMP_VK_NEON_FLOOR (default 2.4, was 1.6). Awaiting a Deck check.
 - Lavapipe race frames show blocky light squares at 16:9 and 16:10 alike.
+- **Soft street-light cones (nv2a_vk.c soft_*, RECOMP_VK_SOFT_VOLUMES=1,
+  Deck default via steamdeck.c; 2026-12-23):** lamp light cones/beams are
+  additive (SRC_ALPHA, ONE) NEON_VP triangle lists, ztest on, no z write,
+  1-3 meshes per lamp (24/48/96 indices; 48 and 96 have a middle ring).
+  Recognised by shape (soft_cone: along one object axis vertices at both
+  ends, one ring >= 1.6x the other, middle rings within 0.375 x radius of
+  the straight surface; extents 1..30; <= 96 indices) -- star flares
+  (crossed quads, 8177Bxxx), sky layers (814C24xx) are not. The draw goes
+  into a scratch image (same pipeline + depth) and is added blurred
+  (32-tap Vogel disc, radius 5% of its screen box x RECOMP_VK_SOFT_K,
+  cap 4% of height). Tried and dropped: fade by thickness along the ray
+  (outer cone is a half shell -> vanished; scene clamp dimmed it in front
+  of walls = "New Year tree"), fade by analytic N.V (low-poly tilted cones,
+  no effect). User approved the blur on the Deck.
+- **Live debugging on the Deck:** `RECOMP_VK_DEBUG_FILE=/tmp/nfsu2x_dbg.txt`
+  (in the Deck's nfsu2x_env.txt), read every 30 frames when its text
+  changes: `log<tag>` logs the next frame's draws + soft candidates,
+  `skiptex <hex>...` hides draws by stage-0 texture, `nosoft`, `k=`,
+  `maxn=`, `minext=`, `mid=`. Screenshot over SSH in desktop mode:
+  `spectacle -b -n -f -o /tmp/x.png` with XDG_RUNTIME_DIR=/run/user/1000
+  WAYLAND_DISPLAY=wayland-0 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus.
 - First Deck test (2026-12-21, v0.6.0 candidate): runs; 1.5x + FSR liked.
 
 ## Audio (host output)

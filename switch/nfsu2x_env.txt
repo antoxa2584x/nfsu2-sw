@@ -1,0 +1,30 @@
+# nfsu2x_env.txt -- release settings. Copy to sdmc:/switch/nfsu2x/
+# KEY=VALUE per line, '#' starts a comment. Anything left out runs at its
+# default. Car reflections and resolution scale are in the game's
+# Options -> Video (saved in nfsu2x_options.txt).
+
+# One frame in flight: the game builds the next frame while the GPU side
+# finishes this one.
+RECOMP_FRAME_LAG=1
+
+# OpenGL build (nfsu2x.nro): GL calls on a thread of their own.
+RECOMP_GL_THREAD=1
+
+# Guest lock handed over by guest priority, like the Xbox scheduler (the
+# audio mixer and the main thread pre-empt the workers).
+RECOMP_GIL_EAGER=1
+
+# No log file, no [perf] reports, no profiler. For a bug report, change
+# this to NFSU2_NO_LOG=0 and send sdmc:/switch/nfsu2x/nfsu2x_log.txt.
+NFSU2_NO_LOG=1
+
+RECOMP_NX_GUEST_RT=0
+RECOMP_AUDIO_VOLUME=100
+NFSU2_NATIVE_VP6=1
+
+# Clocks while the game has focus (restored on exit). More heat and
+# battery; remove these three lines for the system's clocks. Ignored
+# while sys-clk or Horizon OC runs (set clocks in its profile instead).
+NFSU2_CPU_MHZ=1785
+NFSU2_GPU_MHZ=768
+NFSU2_MEM_MHZ=1600

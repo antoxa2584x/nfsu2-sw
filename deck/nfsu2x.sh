@@ -50,4 +50,11 @@ if [ -n "${SteamGameId:-}" ] && [ -f "$HERE/nfsu2x-steam-art.py" ] && command -v
 fi
 
 [ -f nfsu2x_log.txt ] && mv -f nfsu2x_log.txt nfsu2x_log.prev.txt
+# A copy over a USB stick or exFAT card loses the executable bit.
+[ -x "$HERE/nfsu2_recomp" ] || chmod +x "$HERE/nfsu2_recomp" 2>/dev/null
+if [ ! -x "$HERE/nfsu2_recomp" ]; then
+    echo "nfsu2_recomp is not executable here (a FAT/exFAT card?): copy the" \
+         "nfsu2x folder to the internal storage or run chmod +x on it" >nfsu2x_log.txt
+    exit 1
+fi
 exec "$HERE/nfsu2_recomp" "$@" >nfsu2x_log.txt 2>&1

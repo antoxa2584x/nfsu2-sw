@@ -248,6 +248,15 @@ void nfsu2_deck_boot(void)
      * below, presented at 16:10 (main.c / recomp_manual.c). NFSU2_ASPECT=16:9
      * goes back to the filled-and-cut 16:9 picture. */
     setenv("NFSU2_ASPECT", "16:10", 0);
+    /* Renderer extras for the Deck's GPU (nv2a_vk.c), off on every other
+     * build: per-pixel car lighting (Options -> Video -> Car Lighting) and
+     * 16-bit render targets (less banding). =0 in nfsu2x_env.txt turns
+     * either off. */
+    setenv("RECOMP_VK_PIXEL_LIGHT", "1", 0);
+    /* Street-light cones are added blurred: no hard edges at their sides
+     * or where they cut into walls and the road. */
+    setenv("RECOMP_VK_SOFT_VOLUMES", "1", 0);
+    setenv("RECOMP_VK_HIGH_PRECISION", "1", 0);
     /* 2.5x: the 640x480 title at 1600x1200 (square pixels: 2133x1200),
      * supersampled down to the screen. Options -> Video -> Resolution Scale
      * still overrides it once changed (saved as scale=). */

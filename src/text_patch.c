@@ -48,6 +48,10 @@ static const struct { uint32_t hash; const char *text; } s_always[] = {
     { 0x62925361u, "16x" },                      /* "Light Glow" */
     { 0xFD93D884u, "Upscaling" },                /* "Animated Texture" */
     { 0x95B8F38Du, "FSR" },                      /* "Fog" */
+    /* 0x10CD6BBC "Car Lighting" is unused as it is: the row's label */
+    { 0x6B212108u, "Original" },                 /* "DEBUG Physics" */
+    { 0x9CF7A73Cu, "Per-Pixel" },                /* "DEBUG Online" */
+    { 0x35457863u, "Enhanced" },                 /* "DEBUG Rendering" */
     /* Options -> Gameplay row */
     { 0x5CF08EB7u, "Vibration" },                /* "Keyboard Configuration" */
     { 0x06CC3750u, "10%" },                      /* "Crowds" */

@@ -1907,6 +1907,7 @@ extern volatile int nv2a_vk_cube_maps;
 extern volatile int nv2a_vk_scale_pct;
 extern volatile int nv2a_vk_fxaa;
 extern volatile int nv2a_vk_fsr;
+extern volatile int nv2a_vk_car_light;
 extern volatile int nv2a_vk_aniso;
 extern volatile int nv2a_vk_square;
 #endif
@@ -1938,6 +1939,7 @@ static int s_scale_idx = 1;             /* into s_scale_pct: 1.5x */
 static int s_scale_saved;               /* nfsu2x_options.txt had scale= */
 static int s_fxaa = 1;                  /* 0 off, 1 on */
 static int s_fsr = 1;                   /* 0 off, 1 FSR 1 */
+static int s_carlight = 1;              /* 0 original, 1 per pixel, 2 enhanced */
 static int s_aniso_idx = 4;             /* into s_aniso_lvl: 16x */
 static int s_square = 1;                /* 0 off, 1 on */
 static int s_vib_idx = 10;              /* vibration in 10% steps: 100% */
@@ -1975,6 +1977,7 @@ static void picture_changed(void)
 {
     nv2a_vk_fxaa = s_fxaa;
     nv2a_vk_fsr = s_fsr;
+    nv2a_vk_car_light = s_carlight;
     nv2a_vk_aniso = s_aniso_lvl[s_aniso_idx];
     nv2a_vk_square = s_square;
 }
@@ -1985,6 +1988,9 @@ static const uint32_t s_scale_texts[] = {
     0x2A2A4AB3u, 0x822E4E9Bu, 0xB55E7665u, 0xD3588630u,                 /* 1x .. 2.5x */
 };
 static const uint32_t s_fsr_texts[] = { 0x0000CCFAu, 0x95B8F38Du };     /* Off, FSR */
+static const uint32_t s_carlight_texts[] = {
+    0x6B212108u, 0x9CF7A73Cu, 0x35457863u,                              /* Original .. Enhanced */
+};
 static const uint32_t s_aniso_texts[] = {
     0x0000CCFAu, 0xB55E7665u, 0xA7A683ACu, 0x6F2C7417u, 0x62925361u,    /* Off, 2x .. 16x */
 };
@@ -1999,6 +2005,7 @@ static OptRow s_rows[] = {
     { 0x4AC50BCFu, s_scale_texts, 4, &s_scale_idx, scale_changed, 0, 0 }, /* Resolution Scale */
     { 0x4CD775ACu, s_refl_texts, 2, &s_fxaa, picture_changed, 0, 0 },  /* Anti-Aliasing */
     { 0xFD93D884u, s_fsr_texts, 2, &s_fsr, picture_changed, 0, 0 },    /* Upscaling */
+    { 0x10CD6BBCu, s_carlight_texts, 3, &s_carlight, picture_changed, 0, 0 }, /* Car Lighting */
     { 0x4E57D355u, s_aniso_texts, 5, &s_aniso_idx, picture_changed, 0, 0 }, /* Anisotropic */
     { 0xA9C27DFDu, s_refl_texts, 2, &s_square, picture_changed, 0, 0 }, /* Square Pixels */
 #endif
@@ -2010,10 +2017,11 @@ static void options_log(void)
 {
 #ifdef NFSU2_VULKAN
     fprintf(stderr, "[options] car reflections %s, resolution scale %d%%%s, anti-aliasing %s,"
-            " upscaling %s, anisotropic %dx, square pixels %s, vibration %d%%\n",
+            " upscaling %s, car lighting %s, anisotropic %dx, square pixels %s, vibration %d%%\n",
             s_refl ? "on" : "off", s_scale_pct[s_scale_idx],
             nv2a_vk_scale_pct ? "" : " (RECOMP_GL_SCALE)", s_fxaa ? "on" : "off",
-            s_fsr ? "FSR" : "off", s_aniso_lvl[s_aniso_idx], s_square ? "on" : "off", s_vib_idx * 10);
+            s_fsr ? "FSR" : "off",
+            s_carlight == 2 ? "enhanced" : s_carlight ? "per-pixel" : "original", s_aniso_lvl[s_aniso_idx], s_square ? "on" : "off", s_vib_idx * 10);
 #else
     fprintf(stderr, "[options] car reflections %s, vibration %d%%\n",
             s_refl ? "on" : "off", s_vib_idx * 10);
@@ -2042,6 +2050,10 @@ void nfsu2_options_load(void)
                 s_fxaa = line[5] != '0';
             else if (!strncmp(line, "fsr=", 4))
                 s_fsr = line[4] != '0';
+            else if (!strncmp(line, "carlight=", 9)) {
+                int v = atoi(line + 9);
+                s_carlight = v < 0 ? 0 : v > 2 ? 2 : v;
+            }
             else if (!strncmp(line, "vibration=", 10)) {
                 int v = atoi(line + 10);
                 s_vib_idx = v < 0 ? 0 : v > 100 ? 10 : (v + 5) / 10;
@@ -2099,8 +2111,8 @@ static void options_save(void)
     if (s_scale_saved)
         fprintf(f, "scale=%d\n", s_scale_pct[s_scale_idx]);
 #ifdef NFSU2_VULKAN
-    fprintf(f, "fxaa=%d\nfsr=%d\naniso=%d\nsquare=%d\n", s_fxaa, s_fsr,
-            s_aniso_lvl[s_aniso_idx], s_square);
+    fprintf(f, "fxaa=%d\nfsr=%d\ncarlight=%d\naniso=%d\nsquare=%d\n", s_fxaa, s_fsr,
+            s_carlight, s_aniso_lvl[s_aniso_idx], s_square);
 #endif
     for (i = 0; i < N_VOLS; i++)
         if (s_vol_have[i])
