@@ -1179,6 +1179,314 @@ static void tex_fill(VkTex *t, uint32_t va, uint32_t layer)
     tex_copy_from_ring(t, at, 0, layer, 0);
 }
 
+/* ── Texture packs ─────────────────────────────────────────────────────
+ * The game side (NFSU2: src/texture_pack.c) knows which guest textures a
+ * pack replaces: nv2a_vk_texpack_lookup(va, w, h) gives a stable id and
+ * the DDS file, or -1. The file is read and parsed on a loader thread (the
+ * texture shows as it is meanwhile), uploaded here at most 32 MB a frame,
+ * and kept by id -- the same texture streamed in again at another address
+ * reuses it. DXT1/3/5 and 32-bit RGB(A) DDS, with their own mip levels;
+ * larger than the device takes (or RECOMP_TEXPACK_MAX_SIZE), from the
+ * first level that fits. RECOMP_TEXPACK_MB: memory for replacements
+ * (default 2048, least recently used dropped first). */
+int (*nv2a_vk_texpack_lookup)(uint32_t va, uint32_t w, uint32_t h, const char **path);
+
+typedef struct {
+    int id;                     /* -1: free */
+    int state;                  /* 1 loading, 2 ready, 3 failed */
+    VkImage image; VkImageView view; VkDeviceMemory mem;
+    uint32_t bytes, levels, used;
+} RepTex;
+#define REP_SIZE 4096           /* power of two */
+static RepTex   s_rep[REP_SIZE];
+static int      s_rep_init;
+static uint64_t s_rep_bytes, s_rep_budget;
+static uint32_t s_rep_frame_bytes, s_rep_frame, s_rep_levels;
+
+/* Loader thread: jobs in, parsed files out. */
+typedef struct {
+    int id;
+    char *path;
+    uint8_t *data;              /* level 0, 1, ... back to back */
+    uint32_t size, w, h, levels;
+    VkFormat fmt;
+} RepJob;
+#define REP_Q 256
+static RepJob   s_rep_in[REP_Q], s_rep_out[REP_Q];
+static int      s_rep_in_n, s_rep_out_n;
+static pthread_mutex_t s_rep_mx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  s_rep_cv = PTHREAD_COND_INITIALIZER;
+
+static uint32_t dds_level_bytes(VkFormat f, uint32_t w, uint32_t h)
+{
+    uint32_t bw = (w + 3) / 4, bh = (h + 3) / 4;
+    if (f == VK_FORMAT_BC1_RGBA_UNORM_BLOCK)
+        return bw * bh * 8;
+    if (f == VK_FORMAT_BC2_UNORM_BLOCK || f == VK_FORMAT_BC3_UNORM_BLOCK)
+        return bw * bh * 16;
+    return w * h * 4;
+}
+
+/* Reads and checks one DDS file; 0 = unusable. */
+static int dds_load(RepJob *j)
+{
+    FILE *f = fopen(j->path, "rb");
+    uint8_t hd[128];
+    uint32_t pff, fourcc, bits, rmask, amask, mips, l, w, h, need = 0, opaque = 0;
+    long size;
+
+    if (!f)
+        return 0;
+    if (fread(hd, 1, 128, f) != 128 || memcmp(hd, "DDS ", 4)) {
+        fclose(f);
+        return 0;
+    }
+    memcpy(&h, hd + 12, 4);
+    memcpy(&w, hd + 16, 4);
+    memcpy(&mips, hd + 28, 4);
+    memcpy(&pff, hd + 80, 4);
+    memcpy(&fourcc, hd + 84, 4);
+    memcpy(&bits, hd + 88, 4);
+    memcpy(&rmask, hd + 92, 4);
+    memcpy(&amask, hd + 104, 4);
+    if (!w || !h || w > 65536 || h > 65536) {
+        fclose(f);
+        return 0;
+    }
+    if (pff & 4) {
+        if (!s_have_bc) { fclose(f); return 0; }
+        if (!memcmp(&fourcc, "DXT1", 4)) j->fmt = VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+        else if (!memcmp(&fourcc, "DXT3", 4)) j->fmt = VK_FORMAT_BC2_UNORM_BLOCK;
+        else if (!memcmp(&fourcc, "DXT5", 4)) j->fmt = VK_FORMAT_BC3_UNORM_BLOCK;
+        else { fclose(f); return 0; }
+    } else if ((pff & 0x40) && bits == 32) {
+        j->fmt = rmask == 0xFFu ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
+        opaque = !(pff & 1) || !amask;
+    } else {
+        fclose(f);
+        return 0;
+    }
+    fseek(f, 0, SEEK_END);
+    size = ftell(f) - 128;
+    if (!mips) mips = 1;
+    if (mips > full_levels(w, h)) mips = full_levels(w, h);
+    {   /* larger than the device (or RECOMP_TEXPACK_MAX_SIZE) takes: start
+         * at the first mip level that fits */
+        static uint32_t cap;
+        uint32_t skip = 0;
+        if (!cap) {
+            const char *e = getenv("RECOMP_TEXPACK_MAX_SIZE");
+            cap = e && atoi(e) >= 64 ? (uint32_t)atoi(e) : 16384;
+            if (cap > s_max_size) cap = s_max_size;
+        }
+        while ((w > cap || h > cap) && mips > 1) {
+            skip += dds_level_bytes(j->fmt, w, h);
+            w = w > 1 ? w / 2 : 1;
+            h = h > 1 ? h / 2 : 1;
+            mips--;
+        }
+        if (w > cap || h > cap || (long)skip >= size) {
+            fclose(f);
+            return 0;
+        }
+        size -= (long)skip;
+        fseek(f, 128 + (long)skip, SEEK_SET);
+    }
+    for (l = 0; l < mips; l++) {          /* as many levels as the file holds */
+        uint32_t n = dds_level_bytes(j->fmt, w >> l ? w >> l : 1, h >> l ? h >> l : 1);
+        if ((long)(need + n) > size)
+            break;
+        need += n;
+    }
+    if (!l || !(j->data = malloc(need)) || fread(j->data, 1, need, f) != need) {
+        free(j->data);
+        j->data = NULL;
+        fclose(f);
+        return 0;
+    }
+    fclose(f);
+    if (opaque)
+        for (l = 3; l < need; l += 4)
+            j->data[l] = 0xFF;
+    j->w = w; j->h = h; j->levels = l; j->size = need;
+    return 1;
+}
+
+static void *rep_loader(void *arg)
+{
+    (void)arg;
+    pthread_mutex_lock(&s_rep_mx);
+    for (;;) {
+        RepJob j;
+        while (!s_rep_in_n)
+            pthread_cond_wait(&s_rep_cv, &s_rep_mx);
+        j = s_rep_in[--s_rep_in_n];
+        pthread_mutex_unlock(&s_rep_mx);
+        if (!dds_load(&j)) {
+            j.data = NULL;
+            fprintf(stderr, "  [VK] texture pack: %s not usable (not DXT1/3/5 or 32-bit RGB(A))\n",
+                    j.path);
+        }
+        pthread_mutex_lock(&s_rep_mx);
+        if (s_rep_out_n < REP_Q)
+            s_rep_out[s_rep_out_n++] = j;
+        else
+            free(j.data);
+        free(j.path);
+    }
+    return NULL;
+}
+
+static RepTex *rep_find(int id, int add)
+{
+    uint32_t i = ((uint32_t)id * 2654435761u) >> 20 & (REP_SIZE - 1), k;
+    if (!s_rep_init) {
+        const char *e = getenv("RECOMP_TEXPACK_MB");
+        pthread_t th;
+        for (k = 0; k < REP_SIZE; k++) s_rep[k].id = -1;
+        s_rep_budget = (uint64_t)(e && atoi(e) > 0 ? atoi(e) : 2048) << 20;
+        if (pthread_create(&th, NULL, rep_loader, NULL) == 0)
+            pthread_detach(th);
+        s_rep_init = 1;
+    }
+    for (k = 0; k < REP_SIZE; k++, i = (i + 1) & (REP_SIZE - 1)) {
+        if (s_rep[i].id == id)
+            return &s_rep[i];
+        if (s_rep[i].id < 0) {
+            if (!add)
+                return NULL;
+            memset(&s_rep[i], 0, sizeof s_rep[i]);
+            s_rep[i].id = id;
+            return &s_rep[i];
+        }
+    }
+    return NULL;
+}
+
+static void rep_drop(RepTex *r)
+{
+    if (r->image)
+        garbage_add(r->image, r->view, r->mem);
+    s_rep_bytes -= r->bytes;
+    r->image = VK_NULL_HANDLE; r->view = VK_NULL_HANDLE; r->mem = VK_NULL_HANDLE;
+    r->bytes = 0;
+    r->state = 0;               /* loaded again if asked for */
+}
+
+/* Parsed files -> images, at most 32 MB a frame. Outside rendering. */
+static void rep_upload_ready(void)
+{
+    if (s_rep_frame != s_frame) {
+        s_rep_frame = s_frame;
+        s_rep_frame_bytes = 0;
+    }
+    for (;;) {
+        RepJob j;
+        RepTex *r;
+        uint32_t l, w, h, off = 0;
+        pthread_mutex_lock(&s_rep_mx);
+        if (!s_rep_out_n || (s_rep_frame_bytes && s_rep_frame_bytes + s_rep_out[s_rep_out_n - 1].size > (32u << 20))) {
+            pthread_mutex_unlock(&s_rep_mx);
+            return;
+        }
+        j = s_rep_out[--s_rep_out_n];
+        pthread_mutex_unlock(&s_rep_mx);
+        r = rep_find(j.id, 0);
+        if (!r || r->state != 1) {
+            free(j.data);
+            continue;
+        }
+        if (!j.data || !make_image_ml(j.w, j.h, 1, j.levels, j.fmt,
+                                      VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                      VK_IMAGE_ASPECT_COLOR_BIT, &r->image, &r->view, &r->mem)) {
+            r->state = 3;
+            free(j.data);
+            continue;
+        }
+        for (l = 0, w = j.w, h = j.h; l < j.levels; l++) {
+            uint32_t n = dds_level_bytes(j.fmt, w, h);
+            void *dst;
+            VkDeviceSize at = ring_alloc(n, 16, &dst);
+            VkBufferImageCopy rg;
+            if (!dst)
+                break;
+            memcpy(dst, j.data + off, n);
+            off += n;
+            end_rendering();
+            if (!l)
+                barrier_all();
+            memset(&rg, 0, sizeof rg);
+            rg.bufferOffset = at;
+            rg.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+            rg.imageSubresource.mipLevel = l;
+            rg.imageSubresource.layerCount = 1;
+            rg.imageExtent.width = w;
+            rg.imageExtent.height = h;
+            rg.imageExtent.depth = 1;
+            vkCmdCopyBufferToImage(s_cb, s_f->ring, r->image, VK_IMAGE_LAYOUT_GENERAL, 1, &rg);
+            s_transfer_pending = 1;
+            w = w > 1 ? w / 2 : 1;
+            h = h > 1 ? h / 2 : 1;
+        }
+        free(j.data);
+        r->state = 2;
+        r->levels = j.levels;
+        r->bytes = j.size;
+        r->used = s_frame;
+        s_rep_bytes += j.size;
+        s_rep_frame_bytes += j.size;
+        while (s_rep_bytes > s_rep_budget) {
+            RepTex *lru = NULL;
+            uint32_t k;
+            for (k = 0; k < REP_SIZE; k++)
+                if (s_rep[k].id >= 0 && s_rep[k].state == 2 && &s_rep[k] != r
+                    && s_rep[k].used != s_frame && (!lru || s_rep[k].used < lru->used))
+                    lru = &s_rep[k];
+            if (!lru)
+                break;
+            rep_drop(lru);
+        }
+    }
+}
+
+/* The replacement for the texture at va, if one is ready (its mip levels
+ * in s_rep_levels); asks for it to be loaded otherwise. */
+static VkImageView rep_get(uint32_t va, uint32_t w, uint32_t h)
+{
+    const char *path = NULL;
+    int id;
+    RepTex *r;
+
+    s_rep_levels = 0;
+    if (!nv2a_vk_texpack_lookup || (id = nv2a_vk_texpack_lookup(va, w, h, &path)) < 0)
+        return VK_NULL_HANDLE;
+    if (!(r = rep_find(id, 1)))
+        return VK_NULL_HANDLE;
+    if (!r->state) {
+        pthread_mutex_lock(&s_rep_mx);
+        if (s_rep_in_n < REP_Q && (s_rep_in[s_rep_in_n].path = strdup(path)) != NULL) {
+            s_rep_in[s_rep_in_n].id = id;
+            s_rep_in[s_rep_in_n].data = NULL;
+            s_rep_in_n++;
+            r->state = 1;
+            pthread_cond_signal(&s_rep_cv);
+            {
+                static unsigned logged;
+                if (logged++ < 24)
+                    fprintf(stderr, "  [VK] texture pack: %08X %ux%u -> %s\n", va, w, h, path);
+            }
+        }
+        pthread_mutex_unlock(&s_rep_mx);
+    }
+    if (r->state == 1)
+        rep_upload_ready();
+    if (r->state != 2)
+        return VK_NULL_HANDLE;
+    r->used = s_frame;
+    s_rep_levels = r->levels;
+    return r->view;
+}
+
 /* face: bytes per cube face (cube_face_bytes), 0 for a 2D texture;
  * levels: mip levels to sample (1 = none). */
 static VkImageView tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h, uint32_t pitch,
@@ -1192,6 +1500,13 @@ static VkImageView tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h, 
     if (s_have_bc && color == 0x0C) fmt = VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
     if (s_have_bc && color == 0x0E) fmt = VK_FORMAT_BC2_UNORM_BLOCK;
     if (s_have_bc && color == 0x0F) fmt = VK_FORMAT_BC3_UNORM_BLOCK;
+
+    s_rep_levels = 0;
+    if (!face && !pitch && nv2a_vk_texpack_lookup) {
+        VkImageView rv = rep_get(va, w, h);
+        if (rv)
+            return rv;
+    }
 
     for (i = s_tex_head[tex_bucket(va, color, w, h)]; i; i = s_tex_next[i - 1]) {
         VkTex *c = &s_tex[i - 1];
@@ -1252,6 +1567,18 @@ static VkImageView tex_get(uint32_t va, uint32_t color, uint32_t w, uint32_t h, 
             return face ? s_dummy_cube_view : s_dummy_view;
         }
         tex_index_add(t);
+        {   /* RECOMP_TEX_SIG=1: each new texture's first 64 bytes (texture packs) */
+            static int sig = -1;
+            if (sig < 0) sig = getenv("RECOMP_TEX_SIG") && *getenv("RECOMP_TEX_SIG") == '1';
+            if (sig && !face) {
+                const uint8_t *m = (const uint8_t *)xbox_GetMemoryOffset() + va;
+                char hex[129];
+                int q;
+                for (q = 0; q < 64; q++)
+                    sprintf(hex + 2 * q, "%02x", m[q]);
+                fprintf(stderr, "[texsig] %08X %ux%u %02X %u %s\n", va, w, h, color, levels, hex);
+            }
+        }
         if (s_trace)
             LOGE("texture 0x%08X format 0x%02X %ux%u pitch %u%s\n", va, color, w, h, pitch,
                  face ? " cube" : "");
@@ -1510,6 +1837,8 @@ static void bind_stage(const uint32_t *regs, int i, float scale[2], VkDescriptor
         out->imageView = tex_get(va, color, w, h, pitch, 0, levels);
         if (s_hz_texs != texs)
             s_hz_tex_ns += hz_now() - t0;
+        if (s_rep_levels && levels > 1)
+            levels = s_rep_levels;          /* a texture pack's image, its own chain */
     }
     addr = regs[base + 2];
     filter = regs[base + 5];
@@ -5931,6 +6260,17 @@ static void vk_flip(void)
     neon_flush();
     if (neon_on())
         neon_stats();
+    if (s_rep_init && s_frame % 600 == 0 && s_frame) {
+        uint32_t k, ready = 0, failed = 0, wait = 0;
+        for (k = 0; k < REP_SIZE; k++)
+            if (s_rep[k].id >= 0) {
+                ready += s_rep[k].state == 2;
+                failed += s_rep[k].state == 3;
+                wait += s_rep[k].state == 1;
+            }
+        fprintf(stderr, "  [VK] texture pack: %u replacements in memory (%llu MB), %u loading, %u unusable\n",
+                ready, (unsigned long long)(s_rep_bytes >> 20), wait, failed);
+    }
     if (soft_on() && s_frame % 600 == 0 && s_frame) {
         fprintf(stderr, "  [VK] soft volumes: %u in 600 frames\n", s_soft_runs);
         s_soft_runs = 0;

@@ -704,6 +704,32 @@ The toolkit is vendored in `xboxrecomp/`; the default for `XBOXRECOMP_DIR`.
   (outer cone is a half shell -> vanished; scene clamp dimmed it in front
   of walls = "New Year tree"), fade by analytic N.V (low-poly tilted cones,
   no effect). User approved the blur on the Deck.
+- **Texture packs (2026-12-23, src/texture_pack.c + nv2a_vk.c "Texture
+  packs"):** PC packs name each DDS after the texture (Vanilla HD Textures
+  R2: NFSU2_LiveTextures, 633 DDS, 2.2 GB; DXT1/3/5 + 4 RGBA; up to
+  8192x4096). Xbox TPKs (chunk 0xB3300000) keep only name hashes
+  (bStringHash, h*33+c from 0xFFFFFFFF) plus a 23-char debug name in each
+  0x7C TextureInfo (0x33310004: +0x24 hash, +0x30 pixel offset, +0x38 size
+  of all levels, +0x44/46 w/h); pixels start 0x80 past the 0x33320002
+  header. 575/633 names match by hash, the rest only by the cut debug name.
+  The game does NOT keep TPKs/TextureInfo near its textures: the world
+  streams as pixel ranges read from the middle of ZZDATA9 TPKs, and TPKs
+  read whole go to a temp buffer and are copied. Read-hook tracking (tried
+  first) placed textures wrongly. What works: RAM pixels == disc bytes, so
+  content matching -- a boot thread walks every ZZDATA TPK once (0.4 s from
+  page cache), indexes pack textures by w/h + FNV of the first 32 bytes,
+  confirmed by FNV over the first min(ImageSize, 4 KB) (32 bytes alone
+  collided: a HUD texture got the Burger King ad); cached in
+  <pack>/nfsu2x_texpack.idx. Read guest memory at base + va exactly as the
+  renderer does (masking to the low alias read other memory on Linux).
+  Drag start line on lavapipe: 80 replacements, 386 MB; 87 of 401 used
+  textures are in this pack. Not covered: compressed TPKs (0x33310003,
+  JDLZ per texture: front end/global). Renderer: loader thread, 32 MB
+  upload a frame, RECOMP_TEXPACK_MB budget (2048), RECOMP_TEXPACK_MAX_SIZE.
+  Debug: RECOMP_TEX_SIG=1 logs each new texture's first 64 bytes (find it
+  on disc with a raw scan), NFSU2_TEXPACK_TRACE=1 each replacement.
+  Default folder: "textures" next to the game (Switch:
+  sdmc:/switch/nfsu2x/textures), NFSU2_TEXTURE_PACK=<dir>|0.
 - **Live debugging on the Deck:** `RECOMP_VK_DEBUG_FILE=/tmp/nfsu2x_dbg.txt`
   (in the Deck's nfsu2x_env.txt), read every 30 frames when its text
   changes: `log<tag>` logs the next frame's draws + soft candidates,

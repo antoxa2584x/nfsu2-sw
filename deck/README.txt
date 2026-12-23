@@ -48,6 +48,18 @@ _MEM_MHZ settings of the Switch build do nothing here.
 Races run uncapped (up to 60 fps); set a frame limit in Quick Access, or
 NFSU2_FPS_CAP=30 in nfsu2x_env.txt, to save battery.
 
+Texture packs
+-------------
+PC texture packs for NFSU2 that name each .dds after the texture it
+replaces (e.g. "Vanilla HD Textures": a folder NFSU2_LiveTextures) work:
+put the pack's folder into a folder "textures" next to nfsu2x.sh
+(textures/NFSU2_LiveTextures/*.dds). The first start indexes the game's
+textures (a few seconds, saved as textures/nfsu2x_texpack.idx); textures
+swap in a moment after they first appear. DXT1/3/5 and 32-bit DDS.
+NFSU2_TEXTURE_PACK=<folder> uses another folder, =0 turns packs off;
+RECOMP_TEXPACK_MB (default 2048) is the memory they may take.
+Front-end and other compressed textures are not replaced yet.
+
 Files
 -----
 nfsu2x_env.txt      runtime switches (see the comments in it)
