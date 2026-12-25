@@ -24,6 +24,7 @@
 #include "../xboxrecomp/src/kernel/nv2a_backend.h"
 
 extern uint32_t nfsu2_movie_row;
+extern float nfsu2_wide_aspect;         /* recomp_manual.c, 16:9 unless NFSU2_ASPECT */
 extern char nfsu2_movie_name[64];
 
 #define MOVIE_BYTES (640u * 480u * 4u)
@@ -90,7 +91,9 @@ static void movie_hook(Nv2aRawBatch *rb, float *attrs)
             float *p = attrs + (size_t)i * NV2A_RAW_ATTRS * 4;
             attr_get(rb, attrs, 0, i, p);
             p[0] *= CROP_SCALE;
-            p[1] *= CROP_SCALE;
+            /* Height for a 4:3 movie as wide as a screen of aspect a
+             * (NFSU2_ASPECT; at 16:9 the same 1/0.675): (a / (4/3)) / 0.9. */
+            p[1] *= nfsu2_wide_aspect / 1.2f;
         }
         rb->attr_direct &= (uint16_t)~1u;
     }

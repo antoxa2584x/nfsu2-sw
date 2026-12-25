@@ -279,6 +279,16 @@ The toolkit is vendored in `xboxrecomp/`; the default for `XBOXRECOMP_DIR`.
   `[options] volumes ... (restored)`. Linux path to Audio: Main Menu right
   x6 -> a -> a; Profile Manager is left of Options (Save = right x2, two
   Yes/No boxes that default to No).
+- **Right-stick camera look (2026-12-21, recomp_manual.c sub_00099AA0
+  wrapper):** the driving camera (CubicCameraMover, ctor sub_0005F000,
+  vtable 0x344880, update sub_00060CA0) calls the look-at builder
+  sub_00099AA0(out, eye, target, up) from 0x61226 (edi = mover, +0x10 =
+  view 1/2 -> pad 0/1, +0x4C = POV: 0 chase, 2 bumper; White cycles).
+  Stick direction = look direction (down = back), eased, springs back;
+  chase orbits the target, bumper/hood (eye-target < 2.5) turns the head.
+  Right stick from `usb_gamepad_rstick` (usb_gamepad.c). NFSU2_FREE_LOOK=0
+  off (alternate pad layouts put throttle/gears on the right stick),
+  NFSU2_LOOK_MS ease, NFSU2_LOOK_TEST=x,y (scripted), NFSU2_LOOK_TRACE=1.
 - Buttons map by label (Switch A = Xbox A); `RECOMP_PAD_LAYOUT=position`
   swaps to Xbox positions. Y opens the in-game Help box, closed with B.
 
@@ -492,6 +502,242 @@ The toolkit is vendored in `xboxrecomp/`; the default for `XBOXRECOMP_DIR`.
   NVK_SWITCH_MAPPED_COMPLETION=false) and present then blocks. The game
   stops at its first flip. Test the Vulkan build on hardware.
   `RECOMP_VK_TRACE=<n>` + `NFSU2_LOG_SYNC=1` log each renderer step.
+
+## Steam Deck build (started 2026-10-21)
+
+- `deck/build.sh` (WSL, needs docker): compiles in Valve's Steam Runtime 3
+  SDK image (registry.gitlab.steamos.cloud/steamrt/sniper/sdk, glibc 2.31,
+  gcc-14, glslang 15.1 static) into /root/nfsu2x/build-deck, Vulkan, lifted
+  code -O2, `-march=x86-64-v3 -mtune=znver2 -ffp-contract=off` (no FMA
+  contraction: native rewrites are bit-exact), static libstdc++; FFmpeg
+  VP6 built once into /root/nfsu2x/ffmpeg-vp6-deck. Stages deck_out/nfsu2x
+  (nfsu2_recomp, nfsu2x.sh launcher, nfsu2x_env.txt, README.txt, game/)
+  + nfsu2x-deck-<ver>.tar.gz. Runtime needs only system libSDL2-2.0.so.0
+  (the sniper SDK's is sdl2-compat over SDL3 -- not bundled) and libvulkan.
+- Launcher: cd to its folder, exports nfsu2x_env.txt lines not already set,
+  NFSU2_GAME_DIR=./game, log to nfsu2x_log.txt (previous -> .prev).
+- src/steamdeck.c: Deck = DMI Valve Jupiter (LCD) / Galileo (OLED) or
+  SteamDeck=1; NFSU2_DECK=0/1 overrides. Defaults RECOMP_FULLSCREEN=1,
+  NFSU2_DECK_TEXT=1 (replay "Black" -> "RB"). Clocks are Steam's (QAM
+  Performance writes root-only sysfs; stock already boosts to 3.5 GHz):
+  NFSU2_*_MHZ are ignored with a log line; `[clock]` lines log CPU
+  cur/limit, GPU sclk (manual flag), TDP cap at boot, on every change
+  (2 s poll) and once a minute. NFSU2_CLOCK_LOG=0 off.
+- **No pad on any Linux build (fixed 2026-10-21):** nothing called
+  xbox_InputInit, so SDL's controller subsystem never started (Linux tests
+  used RECOMP_PAD_SCRIPT, which bypasses SDL). The first
+  xbox_InputGetState (OHCI thread) runs it now; log `[INPUT] SDL: n
+  joystick(s) attached`, `[INPUT] pad n: <name>`. Also
+  SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1 (unfocused under gamescope).
+- Steam icon: a bare .sh has none. nfsu2x-install.sh writes
+  ~/.local/share/applications/nfsu2x.desktop (name, Icon=nfsu2x.png from
+  assets/icon.jpg); Steam's Add a Non-Steam Game list takes both from it.
+  Also onto ~/Desktop, then kbuildsycoca5/6 (KDE caches its menu). nfsu2x.sh
+  reruns it (--quiet) when the entry is missing or has another Path=. Window
+  icon: RECOMP_WINDOW_ICON=<bmp> (nv2a_vk, SDL_LoadBMP; nfsu2x.bmp), class
+  nfsu2x via SDL_VIDEO_X11/WAYLAND_WMCLASS = the entry's StartupWMClass.
+- SDL input (all Linux): pads hot-plug (rescan every 500 ms while a slot
+  is empty/detached, by joystick instance id), White = LB / Black = RB
+  (360 BC and Switch layout; was swapped), rumble renewed every 500 ms
+  while non-zero (usb_gamepad_output sends only changes; SDL rumble has a
+  duration -- a held rumble used to stop after 1 s).
+- nv2a_vk (non-Switch): RECOMP_WINDOW_TITLE, RECOMP_FULLSCREEN=1, F11 /
+  Alt+Enter toggle, SDL_QUIT (window close, SIGTERM from Steam) exits;
+  present mode MAILBOX before IMMEDIATE (no tearing on desktops). SDL2
+  starts text input with video, which opened Steam's on-screen keyboard at
+  every Deck launch: SDL_HINT_ENABLE_SCREEN_KEYBOARD=0 + SDL_StopTextInput.
+- Steam library art: assets/steam_capsule.png (600x900) and
+  steam_wide.png (920x430), steam_hero.png (1920x620) from SteamGridDB
+  (user's picks; deck/make_art.sh -> art/). nfsu2x-steam-art.py copies
+  them to userdata/<u>/config/grid/<id>{p,,_hero,_logo,_icon}.png; id from
+  SteamGameId >> 32 (launcher, when started by Steam) or shortcuts.vdf
+  (binary KeyValues: appid field, else crc32(exe+name)|0x80000000) for
+  shortcuts pointing into the folder or named "Need for Speed Underground
+  2". Never overwrites (--force does). Shown after Steam restarts.
+- **AMD noise (issue #45):** with RADV's DCC many textures were coloured
+  noise (1.5x; reporter: RADV_DEBUG=nodcc fixes it). nv2a_vk adds nodcc to
+  RADV_DEBUG before vkCreateInstance (RECOMP_VK_DCC=1 keeps DCC). Suspect:
+  draws sampling their own render target (sampled[i] == s, no copy) --
+  counted in RECOMP_DRAW_STATS ("draws sampled their own target"); a copy
+  before such draws would be the real fix. Not verified on AMD.
+- Deck defaults: RECOMP_GL_SCALE=2.5 (until the Video row is changed),
+  RECOMP_PRESENT_FILL=1 (16:9 filled to the 16:10 height, sides cut, never
+  past 4:3; blit crops the source, FXAA viewport off-screen + clamped
+  scissor), NFSU2_DRAW_DISTANCE=1.6.
+- **Draw distance (NFSU2_DRAW_DISTANCE=k, recomp_manual.c):** 0x38D060
+  traffic spawn/keep route distance 250, 0x34036C spawn search 500 (x k);
+  0x3408F8 250 recycle test raised only inside wrappers of sub_00019240/
+  sub_00019280 (shared with sub_0007D910/sub_0017C980 arithmetic); car LOD
+  pixel steps 0x35EBB4/B8/BC 80/40/20 (sub_00204D60) divided by their own
+  NFSU2_CAR_DETAIL (Deck 4 -> 20/10/5 px; level = first T[i] the size
+  reaches, starting at the car's minimum [car+0x34], traffic probably 1);
+  scenery size from sub_001C6900 (native) x k -> sub_001C69C0's 17 px cull
+  and LOD.
+  World sections come from a visibility grid (0x43C630, no constant); camera
+  far plane 10000 (immediate). Reflection far planes 0x39CE0C/10/14 (32/350/
+  60, sub_000AEA90) left alone. Car pool fixed: traffic sparser with k.
+  Helper scripts: /root/nfsu2x/tdraw/.
+- **16:10 picture (NFSU2_ASPECT, Deck default 16:10, v0.6.0, Vulkan only):**
+  sub_000A33F0 builds the projection from the camera's horizontal fov
+  (16-bit angle): vertical angle = fov x aspect, aspect 0.5625 widescreen
+  (0.75 4:3, x0.5 split screen, 0.6 flat = 0x3F19A956 for camera kinds
+  9/10 = reflections), each half angle through _ftol2. The native _ftol2
+  (recomp_manual.c) scales its argument by (16/9)/a when the return address
+  is 0x000A353F (lifted calls push it; aspect still in [ebp+0xC]) -> 16:9
+  width of view + 11% rows, instead of PRESENT_FILL cutting the sides (same
+  view, fewer pixels shown). 2D scales 0x3996AC (853 = 480 x 16/9) and
+  0x35CA44 (576/853), each read once (sub_000AE590, sub_001C1A50), set for
+  a: HUD and front end stay in proportion (title screen identical to the
+  16:9 fill). Renderer: `nv2a_vk_wide_aspect` (present rect, square pixels
+  x 0.75a); movie_crop.c y scale a/1.2. Lavapipe race frames checked.
+- **FSR 1 (v0.6.0, nv2a_vk.c present_picture):** when the picture is shown
+  larger than stored (dh > ph: Deck 1x/1.5x, not 2x/2.5x): FXAA at the
+  surface size (if on) -> EASU into a screen-sized image -> RCAS onto the
+  swapchain (ffx_fsr1.h FP32 port, texel fetches). Options -> Video ->
+  Upscaling Off/FSR (fsr=; labels "Animated Texture"/"Fog" in s_always),
+  RECOMP_VK_FSR=0, RECOMP_VK_FSR_SHARP (stops, 0.25). On the Deck 1.5x+FSR
+  looks sharper than 2x (downscales are bilinear in the FXAA pass, no
+  sharpening). RECOMP_VK_DUMP_PRESENT=<w>x<h> (headless) dumps the frame as
+  presented on a w x h screen.
+- **Suspend/resume:** guest clocks are CLOCK_MONOTONIC (QPC, tick count,
+  vblank, APU), which stops while suspended -- no catch-up storm. Timed
+  waits in win32_compat.c and the 1 ms hardware-poll naps used REALTIME
+  deadlines; a wall-clock step back after resume (NTP) stretched them, now
+  monotonic condvars on Linux. SDL audio: a device found stopped (checked
+  every 256 blocks) is reopened (`[AUDIO] device stopped; reopened`).
+  Real suspend not yet tested.
+- **Per-pixel car lighting (nv2a_vk.c ppl_*, RECOMP_VK_PIXEL_LIGHT=1, Deck
+  only via steamdeck.c):** car paint = vertex program 49D9ED90A6DB68FF (v0 pos, v1 uv, v2
+  normal; c141 eye in object space, c147-c156 a quadratic environment-light
+  function evaluated for N -> diffuse oD0 and for the reflection vector ->
+  specular oD1 (power c125.w), oT1 = reflection via c104-106 for the cube,
+  oT2 Fresnel; c162 = 0/scale/clamp/2). For programs whose combiner samples
+  a cube, read v2 and nothing past v2, the VS also passes v0/v1/v2/nv2a_ib
+  (locations 7-10) and the FS reruns nv2a_program per pixel (renormalised
+  N) and feeds oD0/oD1/oT1/oT2 to the unchanged combiner (binding 6 now
+  visible to fragment shaders). Menu A/B: subtle (soft SH lighting), no
+  artefacts; race fine, validation clean. RECOMP_VK_SHADER_DUMP=<dir>
+  writes every program's GLSL.
+  Options -> Video -> Car Lighting Original/Per-Pixel/Enhanced
+  (`nv2a_vk_car_light`, carlight= in nfsu2x_options.txt, default 1; label
+  0x10CD6BBC "Car Lighting" is an unused string as is, values reuse "DEBUG
+  Physics/Online/Rendering"). Enhanced, car paint only (PPL_CAR, cube on
+  stage 1): Schlick: oT2 (reflection amount) x (1 + 1.5 (1-N.E)^5), and
+  cube texels above luma 0.55 add as glints after the combiner. Cube
+  programs carry the mode they were built for (prog_mode_ok) and are
+  rebuilt on a change. Menu: windshield/hood clearly glossier.
+  Lifting oT2 toward 1 instead (first try) showed road/neon on roofs and
+  what is ahead on rear fenders (Deck): the title keeps oT2 ~0 where its
+  cube lookup is wrong, so Enhanced only scales it.
+- **16-bit render targets (RECOMP_VK_HIGH_PRECISION=1, Deck only via steamdeck.c):**
+  every surface is R16G16B16A16_UNORM when it can blend/filter/blit (same
+  0..1 clamping as the console's 8-bit, not float), pipelines' colour format
+  s_surf_fmt, the present chain's images too; FXAA/RCAS dither (interleaved
+  gradient noise, 1/255) into an 8-bit target. dump_surface blits 16-bit
+  surfaces to 8-bit first. Lavapipe: race/menu fine, validation clean;
+  gradients (lamp cone, smoke) slightly smoother.
+- **Neon (2026-12-21, investigation):** garage Car Select with game_neon
+  (pad: starts, 80s a, 95s left, 100s a, 112s a, 124s/129s right, 135s a;
+  RECOMP_GL_SCALE=1, ~150 s on lavapipe). Draw 224 of that frame = the
+  neon's floor glow: triangle fan, 8 vertices, program 91795FFD81E3A86E,
+  texture 82048500, additive (SRC_ALPHA, ONE), depth test on, into the back
+  buffer after the car; draw 221 just before it (same shape, alpha blend)
+  is likely the car shadow. The tube line under the doors is a separate
+  draw. RECOMP_VK_DRAW_LOG=<frame> lists every draw of a frame,
+  RECOMP_VK_SKIP_DRAW=<n>[,<n2>] drops draws (use RECOMP_VK_INSTANCE=0).
+  The race's dynamic cube (0x83095680 + i*0x10000) dumped: +Y = overhead
+  (ceiling), sides horizontal -- standard orientation, sampled like xemu.
+- **Neon light (nv2a_vk.c neon_*, RECOMP_VK_NEON_LIGHT=1, opt-in
+  everywhere -- the Deck default was dropped 2026-12-23 at the user's
+  request; RECOMP_VK_NEON_GAIN, default 1.5):** neon_is = program
+  NEON_VP, triangle fan of 8, additive SRC_ALPHA/ONE, depth test, no z
+  write. Each such draw (never held for instancing) queues a light
+  (neon_light -> s_neon_q), run by neon_flush before the first draw into
+  another target or without depth test, before a clear, at the flip: run
+  right after the neon draw it blinked in the open world (road/kerbs
+  around the car are drawn later, in a different order each frame). The
+  light is a full-surface pass:
+  depth (texelFetch, depth-only view; depth images get SAMPLED usage when
+  on) -> F = fan frame * M^-1 * (pixel/depth -> oPos map) computed on the
+  CPU (screen = (M v).xyz/w * c160 + c161, M = c96..c99; oPos.xy = pixel *
+  w/pw / aa, oPos.z = depth * zmax); normal from dFdx/dFdy, flipped toward
+  the eye (Mi column 2); light = neon colour (avg v1) x glow texture's
+  smallest mip, 1/(1+(d/R)^2) to the tube rectangle (0.55 of the fan's
+  half extents along the car's own axes, 0.05 x long side above the floor),
+  x soft N.L ((N.L + 0.15) / 1.15), x (1 - smoothstep(0.55, 0.85, up)):
+  nothing on the road (user's call; the title's decal lights it). R and reach from the long
+  side. A car has 3 neon fans (left, right, middle: 5.6 x 0.7 strips and a
+  5 x 3.9 one under the whole car). Additive RGB only; then s_cb_gen++ /
+  s_dyn_valid = 0 / s_desc_cb_gen = 0 (all per-cb caches re-send), full
+  barrier next pass. Deck open world: 3 lights a frame, recognised.
+  First tries: principal axis of the 8 points flipped 90 degrees on the
+  near-square middle fan (light jumped); hard N.L lit tube-shaped bars on
+  the floor; 0.85 extents put the tubes outside the body (doors washed).
+  The title's decal draw is skipped when the light is queued: the pass
+  also draws the floor glow (footprint, soft edges all round via
+  smoothstep on |P.xy|/extent, up-facing surfaces within ~0.35 of the
+  floor, neon colour x texture hue x 1.6) -- the decal texture ended
+  abruptly ("cut" look on the Deck).
+  `[VK] neon: n lights in 600 frames; other additive draws: ...` every
+  600 frames lists unrecognised additive depth-tested draws.
+  Deck feedback (2026-12-23): too dark on asphalt, and at some camera
+  angles light smeared across the road. The log had up to 4.3 lights a
+  frame (3 fans per car): the fans are also drawn into the 320x240 road
+  reflection, and a light there came back on the wet road. Now only
+  targets >= 640x480 get the light (small ones keep the title's decal,
+  counted in the stats line); normals from the neighbour texel nearer in
+  depth per axis (quad derivatives mixed car and road at edges); floor
+  glow wider (smoothstep 0.4..1, not squared) and stronger,
+  RECOMP_VK_NEON_FLOOR (default 2.4, was 1.6). Awaiting a Deck check.
+- Lavapipe race frames show blocky light squares at 16:9 and 16:10 alike.
+- **Soft street-light cones (nv2a_vk.c soft_*, RECOMP_VK_SOFT_VOLUMES=1,
+  Deck default via steamdeck.c; 2026-12-23):** lamp light cones/beams are
+  additive (SRC_ALPHA, ONE) NEON_VP triangle lists, ztest on, no z write,
+  1-3 meshes per lamp (24/48/96 indices; 48 and 96 have a middle ring).
+  Recognised by shape (soft_cone: along one object axis vertices at both
+  ends, one ring >= 1.6x the other, middle rings within 0.375 x radius of
+  the straight surface; extents 1..30; <= 96 indices) -- star flares
+  (crossed quads, 8177Bxxx), sky layers (814C24xx) are not. The draw goes
+  into a scratch image (same pipeline + depth) and is added blurred
+  (32-tap Vogel disc, radius 5% of its screen box x RECOMP_VK_SOFT_K,
+  cap 4% of height). Tried and dropped: fade by thickness along the ray
+  (outer cone is a half shell -> vanished; scene clamp dimmed it in front
+  of walls = "New Year tree"), fade by analytic N.V (low-poly tilted cones,
+  no effect). User approved the blur on the Deck.
+- **Texture packs (2026-12-23, src/texture_pack.c + nv2a_vk.c "Texture
+  packs"):** PC packs name each DDS after the texture (Vanilla HD Textures
+  R2: NFSU2_LiveTextures, 633 DDS, 2.2 GB; DXT1/3/5 + 4 RGBA; up to
+  8192x4096). Xbox TPKs (chunk 0xB3300000) keep only name hashes
+  (bStringHash, h*33+c from 0xFFFFFFFF) plus a 23-char debug name in each
+  0x7C TextureInfo (0x33310004: +0x24 hash, +0x30 pixel offset, +0x38 size
+  of all levels, +0x44/46 w/h); pixels start 0x80 past the 0x33320002
+  header. 575/633 names match by hash, the rest only by the cut debug name.
+  The game does NOT keep TPKs/TextureInfo near its textures: the world
+  streams as pixel ranges read from the middle of ZZDATA9 TPKs, and TPKs
+  read whole go to a temp buffer and are copied. Read-hook tracking (tried
+  first) placed textures wrongly. What works: RAM pixels == disc bytes, so
+  content matching -- a boot thread walks every ZZDATA TPK once (0.4 s from
+  page cache), indexes pack textures by w/h + FNV of the first 32 bytes,
+  confirmed by FNV over the first min(ImageSize, 4 KB) (32 bytes alone
+  collided: a HUD texture got the Burger King ad); cached in
+  <pack>/nfsu2x_texpack.idx. Read guest memory at base + va exactly as the
+  renderer does (masking to the low alias read other memory on Linux).
+  Drag start line on lavapipe: 80 replacements, 386 MB; 87 of 401 used
+  textures are in this pack. Not covered: compressed TPKs (0x33310003,
+  JDLZ per texture: front end/global). Renderer: loader thread, 32 MB
+  upload a frame, RECOMP_TEXPACK_MB budget (2048), RECOMP_TEXPACK_MAX_SIZE.
+  Debug: RECOMP_TEX_SIG=1 logs each new texture's first 64 bytes (find it
+  on disc with a raw scan), NFSU2_TEXPACK_TRACE=1 each replacement.
+  Default folder: "textures" next to the game (Switch:
+  sdmc:/switch/nfsu2x/textures), NFSU2_TEXTURE_PACK=<dir>|0.
+- **Live debugging on the Deck:** `RECOMP_VK_DEBUG_FILE=/tmp/nfsu2x_dbg.txt`
+  (in the Deck's nfsu2x_env.txt), read every 30 frames when its text
+  changes: `log<tag>` logs the next frame's draws + soft candidates,
+  `skiptex <hex>...` hides draws by stage-0 texture, `nosoft`, `k=`,
+  `maxn=`, `minext=`, `mid=`. Screenshot over SSH in desktop mode:
+  `spectacle -b -n -f -o /tmp/x.png` with XDG_RUNTIME_DIR=/run/user/1000
+  WAYLAND_DISPLAY=wayland-0 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus.
+- First Deck test (2026-12-21, v0.6.0 candidate): runs; 1.5x + FSR liked.
 
 ## Audio (host output)
 

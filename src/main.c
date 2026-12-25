@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <string.h>
 
 #include <xbox/xboxrecomp.h>
@@ -34,6 +35,7 @@ void switch_error_dialog(const char *msg, const char *details);
 #elif !defined(_WIN32)
 int SDL_ShowSimpleMessageBox(uint32_t flags, const char *title, const char *message,
                              void *window);
+void nfsu2_deck_boot(void);         /* steamdeck.c: Steam Deck defaults, clocks */
 #endif
 
 extern RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp;
@@ -246,6 +248,7 @@ void xbox_gil_enter(void);             /* kernel_bridge.c: the guest lock */
 void xbox_gil_leave(void);
 void xbox_gil_mark_main(void);
 void nfsu2_text_patch_init(void);    /* text_patch.c: Switch button names */
+void nfsu2_texture_pack_init(const char *game_dir); /* texture_pack.c: DDS replacements */
 void nfsu2_options_load(void);      /* recomp_manual.c: Options -> Video rows */
 
 #ifdef __SWITCH__
@@ -321,6 +324,10 @@ static int game_main(void)
     setenv("RECOMP_USB", "1", 0);       /* the pad is on the MCPX's OHCI */
     setenv("RECOMP_PB_EXEC", "1", 0);   /* the title draws through NV2A */
 #endif
+#if !defined(_WIN32) && !defined(__SWITCH__)
+    setenv("RECOMP_WINDOW_TITLE", "Need for Speed Underground 2", 0);
+    nfsu2_deck_boot();
+#endif
 #if defined(__SWITCH__)
     /* Every periodic log line flushes to the SD card; keep the log to what
      * matters on a console. RECOMP_QUIET=0 in nfsu2x_env.txt brings it back. */
@@ -340,6 +347,32 @@ static int game_main(void)
         return 1;
     }
     printf("XBE %s: %zu bytes\n", xbe_path, xbe_size);
+
+    /* The lifted code is this one XBE (NTSC-U, built 2004-11-22): another
+     * region, a demo or NFSU1 boots into wrong addresses and crashes on the
+     * first call (issue #51). Header +0x114 = link time, +0x118 = cert VA,
+     * cert +0x08 = title ID. NFSU2_XBE_CHECK=0 skips this. */
+    if (!getenv("NFSU2_XBE_CHECK") || strcmp(getenv("NFSU2_XBE_CHECK"), "0") != 0) {
+        const uint8_t *x = (const uint8_t *)xbe_data;
+        uint32_t base = 0, stamp = 0, cert = 0, title = 0;
+        if (xbe_size >= 0x178 && memcmp(x, "XBEH", 4) == 0) {
+            memcpy(&base, x + 0x104, 4);
+            memcpy(&stamp, x + 0x114, 4);
+            memcpy(&cert, x + 0x118, 4);
+            cert -= base;
+            if (cert <= xbe_size - 0x0C)
+                memcpy(&title, x + cert + 0x08, 4);
+        }
+        printf("XBE title %08X, link time %08X\n", title, stamp);
+        if (xbe_size != 4038656 || stamp != 0x41724013u || title != 0x4541005Au) {
+            fatal("This default.xbe is not the supported one. The port needs "
+                  "Need for Speed Underground 2 for the Xbox, NTSC-U (USA) "
+                  "disc: default.xbe of 4038656 bytes. Other regions, demos "
+                  "and patched XBEs do not work.");
+            free(xbe_data);
+            return 1;
+        }
+    }
 
     if (!xbox_MemoryLayoutInit(xbe_data, xbe_size)) {
         fatal("Failed to initialise the Xbox memory layout "
@@ -368,6 +401,58 @@ static int game_main(void)
             }
         }
     }
+
+    /* Draw distance (recomp_manual.c): traffic, car and scenery detail k
+     * times further. NFSU2_DRAW_DISTANCE=<k> (1..4); default 1.6 on a Steam
+     * Deck, 1 (the Xbox's) elsewhere. */
+    /* Car detail: each car model level kept NFSU2_CAR_DETAIL times further
+     * (1..16); default 4 on a Steam Deck, else the draw distance factor. */
+    {
+        extern void nfsu2_draw_distance_init(float k);
+        extern void nfsu2_car_detail_init(float k);
+        const char *e = getenv("NFSU2_DRAW_DISTANCE");
+        const char *c = getenv("NFSU2_CAR_DETAIL");
+        float k = 1.0f, ck;
+        int deck = 0;
+#if !defined(_WIN32) && !defined(__SWITCH__)
+        extern int nfsu2_is_steam_deck(void);
+        deck = nfsu2_is_steam_deck();
+        if (deck)
+            k = 1.6f;
+#endif
+        if (e && *e)
+            k = (float)atof(e);
+        ck = deck ? 4.0f : k;
+        if (c && *c)
+            ck = (float)atof(c);
+        nfsu2_draw_distance_init(k);
+        nfsu2_car_detail_init(ck);
+    }
+
+#if defined(NFSU2_VULKAN)
+    /* Widescreen picture aspect (recomp_manual.c nfsu2_aspect_init):
+     * NFSU2_ASPECT=16:10 (or 1.6) renders the 16:9 width of view with more
+     * rows instead of a 16:9 picture whose sides a 16:10 screen cuts off;
+     * the renderer presents the anamorphic 640x480 at that aspect. Steam
+     * Deck default 16:10; 16:9 elsewhere. Vulkan builds only (nv2a_gl
+     * presents 16:9). */
+    {
+        extern void nfsu2_aspect_init(float a);
+        extern float nfsu2_wide_aspect;
+        extern volatile float nv2a_vk_wide_aspect;
+        const char *e = getenv("NFSU2_ASPECT");
+        unsigned aw, ah;
+        float a = 0.0f;
+        if (e && sscanf(e, "%u:%u", &aw, &ah) == 2 && aw && ah)
+            a = (float)aw / (float)ah;
+        else if (e && *e)
+            a = (float)atof(e);
+        if (a > 0.0f) {
+            nfsu2_aspect_init(a);
+            nv2a_vk_wide_aspect = nfsu2_wide_aspect;
+        }
+    }
+#endif
 
     /* The emulated APU. DirectSound's accesses reach it through the MMIO
      * accessors the DSOUND section is lifted with (regen.sh passes
@@ -421,6 +506,7 @@ static int game_main(void)
 
     xbox_kernel_init();
     nfsu2_text_patch_init();
+    nfsu2_texture_pack_init(game_dir);
     nfsu2_options_load();
     xbox_path_init(game_dir, NFSU2_DEFAULT_SAVE_DIR);
     xbox_kernel_bridge_init();

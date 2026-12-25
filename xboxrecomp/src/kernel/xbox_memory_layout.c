@@ -1130,6 +1130,23 @@ static void nv2a_ack_flags(volatile uint32_t *regs)
 static pthread_mutex_t s_hw_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  s_hw_cond = PTHREAD_COND_INITIALIZER;
 static volatile int    s_hw_sleepers;
+
+/* Linux: the 1 ms naps run on the monotonic clock, so a wall-clock step
+ * back (resume from sleep, NTP) cannot stretch them (see win32_compat.c).
+ * Set up before main: wakers may broadcast before the first nap. */
+#if defined(__linux__)
+#define HW_WAIT_CLOCK CLOCK_MONOTONIC
+__attribute__((constructor)) static void hw_cond_init(void)
+{
+    pthread_condattr_t a;
+    pthread_condattr_init(&a);
+    pthread_condattr_setclock(&a, HW_WAIT_CLOCK);
+    pthread_cond_init(&s_hw_cond, &a);
+    pthread_condattr_destroy(&a);
+}
+#else
+#define HW_WAIT_CLOCK CLOCK_REALTIME
+#endif
 static volatile unsigned s_hw_wakes;
 
 /* The kickoff's write-combine flush (NV2A_ACK's first entry) is answered
@@ -1179,7 +1196,7 @@ static void nv2a_thread_pause(int busy)
     } else {
         struct timespec ts;
         unsigned seen;
-        clock_gettime(CLOCK_REALTIME, &ts);
+        clock_gettime(HW_WAIT_CLOCK, &ts);
         ts.tv_nsec += 1000000L;
         if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
         pthread_mutex_lock(&s_hw_lock);

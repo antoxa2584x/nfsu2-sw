@@ -411,6 +411,32 @@ int xa2_submit_samples(const int16_t *samples, int num_samples)
     if (!g_sdla_dev) return 0;
     if (num_samples > SDLA_MAX_SAMPLES) num_samples = SDLA_MAX_SAMPLES;
 
+#if !defined(__SWITCH__)
+    /* The device can go away under us: the output changed (headset, dock)
+     * or the audio server restarted across a suspend. SDL then marks it
+     * stopped and stops draining -- silence for the rest of the session.
+     * Check every 256 blocks (~1.4 s) and open the default device again. */
+    static unsigned s_calls;
+    if ((++s_calls & 255) == 0 &&
+        SDL_GetAudioDeviceStatus(g_sdla_dev) == SDL_AUDIO_STOPPED) {
+        SDL_AudioSpec want, have;
+        SDL_AudioDeviceID dev;
+        SDL_zero(want);
+        want.freq     = SDLA_SAMPLE_RATE;
+        want.format   = AUDIO_S16SYS;
+        want.channels = SDLA_CHANNELS;
+        want.samples  = 1024;
+        SDL_CloseAudioDevice(g_sdla_dev);
+        dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+        fprintf(stderr, "[AUDIO] device stopped; reopened: %s\n",
+                dev ? "ok" : SDL_GetError());
+        g_sdla_dev = dev;
+        if (!dev)
+            return 0;     /* the APU paces by wall clock from here on */
+        SDL_PauseAudioDevice(dev, 0);
+    }
+#endif
+
     /* A device that stopped draining (a suspended applet) must not grow the
      * queue without bound; the frame thread stops waiting on it too. */
     queued = xa2_queued();

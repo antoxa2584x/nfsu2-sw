@@ -407,6 +407,8 @@ int usb_gamepad_connected(int dev)
         || xbox_InputGetState((DWORD)dev, &state) == 0;
 }
 
+volatile int16_t usb_gamepad_rstick[USB_GAMEPADS][2];
+
 int usb_gamepad_report(int dev, uint8_t *out, int max)
 {
     XBOX_INPUT_STATE state;
@@ -457,6 +459,7 @@ int usb_gamepad_report(int dev, uint8_t *out, int max)
     }
 
     if (xbox_InputGetState((DWORD)dev, &state) != 0) {
+        usb_gamepad_rstick[dev][0] = usb_gamepad_rstick[dev][1] = 0;
         out[2] = synth;
         pad_script(dev, &out[2], &out[4]);
         return 20;
@@ -475,6 +478,8 @@ int usb_gamepad_report(int dev, uint8_t *out, int max)
     out[17] = (uint8_t)((g->sThumbRX >> 8) & 0xFF);
     out[18] = (uint8_t)(g->sThumbRY & 0xFF);
     out[19] = (uint8_t)((g->sThumbRY >> 8) & 0xFF);
+    usb_gamepad_rstick[dev][0] = g->sThumbRX;
+    usb_gamepad_rstick[dev][1] = g->sThumbRY;
     pad_script(dev, &out[2], &out[4]);
     return 20;
 }

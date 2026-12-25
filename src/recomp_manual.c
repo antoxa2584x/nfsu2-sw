@@ -771,11 +771,61 @@ __attribute__((noinline, cold)) static void ftol2_slow(void)
     esp += 4;
 }
 
+/* ── Widescreen aspect other than 16:9 (NFSU2_ASPECT, main.c) ──
+ *
+ * NFSU2's 16:9 mode renders an anamorphic 640x480 picture the TV stretches.
+ * The view's projection (sub_000A33F0) takes the camera's horizontal field
+ * of view, a 16-bit angle, and makes the vertical one fov x aspect, with
+ * aspect = 0.5625 in widescreen (0.75 in 4:3; x0.5 per split-screen view,
+ * x[0x34A978] for some camera kinds; 0.6 flat for kinds 9/10, the
+ * reflection views), then cot() of each half angle, converted through
+ * _ftol2 -- the vertical one returns to 0x000A353F, with the aspect still
+ * in [ebp+0xC]. Scaling that argument by (16/9) / a keeps the 16:9 width of
+ * view and adds the rows a taller screen has (16:10 on the Steam Deck:
+ * x1.111), instead of cutting the sides off a 16:9 picture. The renderer
+ * then stretches the 640x480 to a, not 16:9 (nv2a_vk_wide_aspect).
+ *
+ * Two screen-space scales follow the same width: 576 / 853 in sub_000AE590
+ * (0x3996AC = 853, the 16:9 width at 480 rows) and 0.675264 = 576 / 853 in
+ * sub_001C1A50 (0x35CA44); each constant is read only there. The 2D front
+ * end and HUD are laid out for 16:9 and come out (16/9)/a narrower.
+ * movie_crop.c fits the movies to a. */
+float nfsu2_wide_aspect = 16.0f / 9.0f;
+static double s_aspect_k;               /* 0 = 16:9; else (16/9) / aspect */
+
+void nfsu2_aspect_init(float a)
+{
+    float *w = (float *)XBOX_PTR(0x003996ACu), *s = (float *)XBOX_PTR(0x0035CA44u);
+
+    if (!(a >= 1.4f && a <= 16.0f / 9.0f) || fabsf(a - 16.0f / 9.0f) < 0.001f)
+        return;
+    if (*w != 853.0f || fabsf(*s - 0.675264f) > 1e-5f) {
+        fprintf(stderr, "[aspect] unexpected constants (%g, %g); staying 16:9\n", *w, *s);
+        return;
+    }
+    nfsu2_wide_aspect = a;
+    s_aspect_k = (16.0 / 9.0) / a;
+    *w = 480.0f * a;
+    *s = 576.0f / (480.0f * a);
+    fprintf(stderr, "[aspect] widescreen picture %.3f:1 (16:9 width, %.0f%% taller view)\n",
+            a, (s_aspect_k - 1.0) * 100.0);
+}
+
+__attribute__((noinline, cold)) static void aspect_fix(void)
+{
+    if (MEM32(esp) != 0x000A353Fu || !(MEM8(0x003EA5DCu) & 1) ||
+        MEM32(g_ebp + 0xCu) == 0x3F19A956u)     /* not widescreen; reflection views */
+        return;
+    g_fp_stack[g_fp_top & 7] *= s_aspect_k;
+}
+
 inline void sub_002A68EC(void)
 {
     uint32_t a, d, c, frame;
     int top;
 
+    if (__builtin_expect(s_aspect_k != 0.0, 0))
+        aspect_fix();                   /* the projection's vertical angle */
     if (__builtin_expect(s_ftol_mode != 1, 0)) {
         ftol2_slow();                   /* first call, lifted or check mode */
         return;
@@ -930,6 +980,90 @@ void sub_0004B260(void)
     esp += 4;
 }
 
+/* ── Draw distance (NFSU2_DRAW_DISTANCE, Steam Deck default 1.6) ──
+ *
+ * k scales how far traffic exists and how far cars and scenery keep their
+ * detail (1 = the Xbox):
+ *   0x38D060  250  traffic: spawn distance ahead along the road, and the
+ *                  route distance a car is kept at (sub_0003DCB0/0003D940
+ *                  place, sub_000192D0/00020A20 keep/count)
+ *   0x34036C  500  farthest a spawn candidate may be from the player
+ *                  (sub_0003DCB0; sub_000396D0's roaming racers)
+ *   0x3408F8  250  the other recycle test (sub_00019240 by route,
+ *                  sub_00019280 straight line without a road net). Shared
+ *                  with unrelated arithmetic (sub_0007D910, sub_0017C980),
+ *                  so it is raised only while those two run (wrappers).
+ *   (car detail has its own factor: nfsu2_car_detail_init below)
+ *   sub_001C6900   scenery size in pixels for sub_001C69C0's culling (17 px)
+ *                  and LOD choice: multiplied by k (native path only, not
+ *                  under RECOMP_NATIVE=0 or RECOMP_NATIVE_CHECK=1).
+ * The world itself comes from a precomputed visibility grid (no constant),
+ * and the camera's far plane is already 10 km. The car pool is fixed, so
+ * traffic gets sparser as k grows. */
+static float s_draw_k = 1.0f;
+
+static void patch_float(uint32_t va, float was, float now)
+{
+    if (MEMF(va) == was)
+        MEMF(va) = now;
+    else
+        fprintf(stderr, "[draw] 0x%06X is %g, not %g: left alone\n", va, MEMF(va), was);
+}
+
+void nfsu2_draw_distance_init(float k)
+{
+    if (!(k > 1.0f) || k > 4.0f) {
+        if (k != 1.0f)
+            fprintf(stderr, "[draw] NFSU2_DRAW_DISTANCE %g ignored (1..4)\n", k);
+        return;
+    }
+    s_draw_k = k;
+    patch_float(0x38D060, 250.0f, 250.0f * k);
+    patch_float(0x34036C, 500.0f, 500.0f * k);
+    printf("[draw] distance x%.2f: traffic %.0f m (spawn search %.0f m), scenery x%.2f\n",
+           k, MEMF(0x38D060), MEMF(0x34036C), k);
+}
+
+/* Car detail (NFSU2_CAR_DETAIL=k, Steam Deck default 4): sub_00204D60 picks
+ * a car's model by its projected size in title pixels, view[+0xC] * 3 /
+ * (d - 3). From the car's lowest allowed level ([car+0x34]; traffic seems
+ * to start at 1, its level-0 model is not there to draw) it steps down
+ * while the size is under T[level], T = 80, 40, 20 px, then 0 (0x35EBB4..
+ * C0). The steps divided by k keep every level k times further away; the
+ * per-car minimum is left alone. More polygons, the same draws. */
+void nfsu2_car_detail_init(float k)
+{
+    if (!(k > 1.0f) || k > 16.0f) {
+        if (k != 1.0f)
+            fprintf(stderr, "[draw] NFSU2_CAR_DETAIL %g ignored (1..16)\n", k);
+        return;
+    }
+    patch_float(0x35EBB4, 80.0f, 80.0f / k);
+    patch_float(0x35EBB8, 40.0f, 40.0f / k);
+    patch_float(0x35EBBC, 20.0f, 20.0f / k);
+    printf("[draw] car detail x%.2f: model steps %.1f/%.1f/%.1f px\n", k,
+           MEMF(0x35EBB4), MEMF(0x35EBB8), MEMF(0x35EBBC));
+}
+
+extern void sub_00019240_gen(void);
+extern void sub_00019280_gen(void);
+
+static void with_traffic_radius(void (*fn)(void))
+{
+    float was;
+    if (s_draw_k == 1.0f) {
+        fn();
+        return;
+    }
+    was = MEMF(0x3408F8);
+    MEMF(0x3408F8) = 250.0f * s_draw_k;
+    fn();
+    MEMF(0x3408F8) = was;
+}
+
+void sub_00019240(void) { with_traffic_radius(sub_00019240_gen); }
+void sub_00019280(void) { with_traffic_radius(sub_00019280_gen); }
+
 /* sub_001C6900: cdecl (obj, const float p[3], float r) -> int. d = p - c
  * (c at obj+0x60); if d.n (n at obj+0x70) < -r: 0. Otherwise L = |d| - r
  * (as a float) and v = L > r ? A / L * r : A (A at obj+0x80), truncated
@@ -981,6 +1115,8 @@ void sub_001C6900(void)
     memcpy(&r, &rv, 4);
     x0 = g_xmm0;
     if (sphere_fade(obj, p, r, &cmp, &cc, &v, &l) == 0) {
+        if (mode == 1)
+            v *= s_draw_k;                  /* draw distance (see above) */
         res = (uint32_t)(int32_t)v;
         x0.f[0] = v;
         x0.f[1] = l;
@@ -1728,14 +1864,16 @@ void sub_0033518D(void)
  * still decides, and the row shows the nearest step.
  *
  * Picture rows (Vulkan build only; renderer: nv2a_vk.c): Anti-Aliasing =
- * FXAA in the present pass (nv2a_vk_fxaa); Anisotropic = Off/2x/4x/8x/16x
+ * FXAA in the present pass (nv2a_vk_fxaa); Upscaling = Off/FSR, AMD FSR 1
+ * whenever the picture is shown larger than it is rendered (nv2a_vk_fsr;
+ * labels "Animated Texture"/"Fog", PC-only); Anisotropic = Off/2x/4x/8x/16x
  * on the title's mipmapped textures (nv2a_vk_aniso); Square Pixels = in
  * 16:9, 4/3 more columns on surfaces without horizontal AA (races 1280x720
  * at 1.5x instead of 960x720; nv2a_vk_square, applied at the next flip).
  * The renderer's env switches still force each one off.
  *
  * Kept in nfsu2x_options.txt (sdmc:/switch/nfsu2x/ on the Switch, the
- * working directory elsewhere; reflections=, scale=, fxaa=, aniso=,
+ * working directory elsewhere; reflections=, scale=, fxaa=, fsr=, aniso=,
  * square=), not in the game profile; loaded at boot
  * (nfsu2_options_load, main.c). RECOMP_VK_CUBE=0 still forces the
  * reflections off in the renderer.
@@ -1768,6 +1906,8 @@ void sub_0033518D(void)
 extern volatile int nv2a_vk_cube_maps;
 extern volatile int nv2a_vk_scale_pct;
 extern volatile int nv2a_vk_fxaa;
+extern volatile int nv2a_vk_fsr;
+extern volatile int nv2a_vk_car_light;
 extern volatile int nv2a_vk_aniso;
 extern volatile int nv2a_vk_square;
 #endif
@@ -1798,6 +1938,8 @@ static int s_refl = 1;                  /* 0 off, 1 on */
 static int s_scale_idx = 1;             /* into s_scale_pct: 1.5x */
 static int s_scale_saved;               /* nfsu2x_options.txt had scale= */
 static int s_fxaa = 1;                  /* 0 off, 1 on */
+static int s_fsr = 1;                   /* 0 off, 1 FSR 1 */
+static int s_carlight = 1;              /* 0 original, 1 per pixel, 2 enhanced */
 static int s_aniso_idx = 4;             /* into s_aniso_lvl: 16x */
 static int s_square = 1;                /* 0 off, 1 on */
 static int s_vib_idx = 10;              /* vibration in 10% steps: 100% */
@@ -1834,6 +1976,8 @@ static void scale_changed(void)
 static void picture_changed(void)
 {
     nv2a_vk_fxaa = s_fxaa;
+    nv2a_vk_fsr = s_fsr;
+    nv2a_vk_car_light = s_carlight;
     nv2a_vk_aniso = s_aniso_lvl[s_aniso_idx];
     nv2a_vk_square = s_square;
 }
@@ -1842,6 +1986,10 @@ static void picture_changed(void)
 static const uint32_t s_refl_texts[] = { 0x0000CCFAu, 0x0000063Cu };    /* Off, On */
 static const uint32_t s_scale_texts[] = {
     0x2A2A4AB3u, 0x822E4E9Bu, 0xB55E7665u, 0xD3588630u,                 /* 1x .. 2.5x */
+};
+static const uint32_t s_fsr_texts[] = { 0x0000CCFAu, 0x95B8F38Du };     /* Off, FSR */
+static const uint32_t s_carlight_texts[] = {
+    0x6B212108u, 0x9CF7A73Cu, 0x35457863u,                              /* Original .. Enhanced */
 };
 static const uint32_t s_aniso_texts[] = {
     0x0000CCFAu, 0xB55E7665u, 0xA7A683ACu, 0x6F2C7417u, 0x62925361u,    /* Off, 2x .. 16x */
@@ -1856,6 +2004,8 @@ static OptRow s_rows[] = {
 #ifdef NFSU2_VULKAN
     { 0x4AC50BCFu, s_scale_texts, 4, &s_scale_idx, scale_changed, 0, 0 }, /* Resolution Scale */
     { 0x4CD775ACu, s_refl_texts, 2, &s_fxaa, picture_changed, 0, 0 },  /* Anti-Aliasing */
+    { 0xFD93D884u, s_fsr_texts, 2, &s_fsr, picture_changed, 0, 0 },    /* Upscaling */
+    { 0x10CD6BBCu, s_carlight_texts, 3, &s_carlight, picture_changed, 0, 0 }, /* Car Lighting */
     { 0x4E57D355u, s_aniso_texts, 5, &s_aniso_idx, picture_changed, 0, 0 }, /* Anisotropic */
     { 0xA9C27DFDu, s_refl_texts, 2, &s_square, picture_changed, 0, 0 }, /* Square Pixels */
 #endif
@@ -1867,10 +2017,11 @@ static void options_log(void)
 {
 #ifdef NFSU2_VULKAN
     fprintf(stderr, "[options] car reflections %s, resolution scale %d%%%s, anti-aliasing %s,"
-            " anisotropic %dx, square pixels %s, vibration %d%%\n",
+            " upscaling %s, car lighting %s, anisotropic %dx, square pixels %s, vibration %d%%\n",
             s_refl ? "on" : "off", s_scale_pct[s_scale_idx],
             nv2a_vk_scale_pct ? "" : " (RECOMP_GL_SCALE)", s_fxaa ? "on" : "off",
-            s_aniso_lvl[s_aniso_idx], s_square ? "on" : "off", s_vib_idx * 10);
+            s_fsr ? "FSR" : "off",
+            s_carlight == 2 ? "enhanced" : s_carlight ? "per-pixel" : "original", s_aniso_lvl[s_aniso_idx], s_square ? "on" : "off", s_vib_idx * 10);
 #else
     fprintf(stderr, "[options] car reflections %s, vibration %d%%\n",
             s_refl ? "on" : "off", s_vib_idx * 10);
@@ -1897,6 +2048,12 @@ void nfsu2_options_load(void)
                 s_refl = line[12] != '0';
             else if (!strncmp(line, "fxaa=", 5))
                 s_fxaa = line[5] != '0';
+            else if (!strncmp(line, "fsr=", 4))
+                s_fsr = line[4] != '0';
+            else if (!strncmp(line, "carlight=", 9)) {
+                int v = atoi(line + 9);
+                s_carlight = v < 0 ? 0 : v > 2 ? 2 : v;
+            }
             else if (!strncmp(line, "vibration=", 10)) {
                 int v = atoi(line + 10);
                 s_vib_idx = v < 0 ? 0 : v > 100 ? 10 : (v + 5) / 10;
@@ -1954,7 +2111,8 @@ static void options_save(void)
     if (s_scale_saved)
         fprintf(f, "scale=%d\n", s_scale_pct[s_scale_idx]);
 #ifdef NFSU2_VULKAN
-    fprintf(f, "fxaa=%d\naniso=%d\nsquare=%d\n", s_fxaa, s_aniso_lvl[s_aniso_idx], s_square);
+    fprintf(f, "fxaa=%d\nfsr=%d\ncarlight=%d\naniso=%d\nsquare=%d\n", s_fxaa, s_fsr,
+            s_carlight, s_aniso_lvl[s_aniso_idx], s_square);
 #endif
     for (i = 0; i < N_VOLS; i++)
         if (s_vol_have[i])
@@ -2291,6 +2449,158 @@ void recomp_icall_not_code_log(uint32_t va)
             va, (unsigned long long)hits[i],
             (unsigned long long)g_icall_count);
     fflush(stderr);
+}
+
+/* ── Camera look with the right stick (sub_00099AA0) ─────────
+ *
+ * The Xbox game has no free look. The driving camera (CubicCameraMover:
+ * ctor sub_0005F000, vtable 0x344880, update sub_00060CA0; bumper, hood
+ * and chase views alike) builds its view once a frame with
+ * sub_00099AA0(out, eye, target, up), a cdecl look-at matrix, from
+ * 0x00061226 (returns to 0x0006122B) with edi = the mover; the mover's
+ * +0x10 is its view (1 = player 1, 2 = player 2 in split screen). Other
+ * movers (replay, garage, NIS, mirror) are left alone.
+ *
+ * The stick points the view: up = ahead (unchanged), right = look right,
+ * down = look back; released, the camera swings back. The turn eases in
+ * and out (NFSU2_LOOK_MS, default 90 ms to ~63%). In chase views (POV 0,
+ * eye ~6 m from the target, which sits on the car) the eye orbits the
+ * target, circling the car; in bumper/hood views (POV 2, target ~1 m
+ * ahead; White cycles them) the target turns round the eye. The vectors
+ * are rewritten in place, so the rest of the update (the listener, the
+ * camera's position) sees the turned camera. NFSU2_FREE_LOOK=0 off (some alternate controller
+ * layouts use the right stick for the throttle or gears);
+ * NFSU2_LOOK_TEST=<x>,<y> holds the stick there (scripted Linux tests);
+ * NFSU2_LOOK_TRACE=1 logs the vectors once a second. */
+extern void sub_00099AA0_gen(void);
+extern volatile int16_t usb_gamepad_rstick[2][2];   /* usb_gamepad.c: x, y per pad */
+#include <time.h>
+
+static struct {
+    int on, trace, test, tx, ty;
+    float tau;
+} s_look = { -1 };
+
+static void look_init(void)
+{
+    const char *e = getenv("NFSU2_FREE_LOOK");
+    s_look.on = !(e && *e == '0');
+    e = getenv("NFSU2_LOOK_TRACE");
+    s_look.trace = e && *e && *e != '0';
+    e = getenv("NFSU2_LOOK_TEST");
+    s_look.test = e && sscanf(e, "%d,%d", &s_look.tx, &s_look.ty) == 2;
+    e = getenv("NFSU2_LOOK_MS");
+    s_look.tau = (e && atoi(e) > 0 ? atoi(e) : 90) / 1000.0f;
+    fprintf(stderr, "[look] right-stick camera look %s\n",
+            s_look.on ? "on (NFSU2_FREE_LOOK=0 off)" : "off");
+}
+
+static double look_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec + ts.tv_nsec * 1e-9;
+}
+
+/* v turned by a (radians) about the unit axis u (Rodrigues). */
+static void look_rotate(float v[3], const float u[3], float a)
+{
+    float c = cosf(a), s = sinf(a);
+    float d = u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
+    float x[3] = { u[1] * v[2] - u[2] * v[1],
+                   u[2] * v[0] - u[0] * v[2],
+                   u[0] * v[1] - u[1] * v[0] };
+    int i;
+    for (i = 0; i < 3; i++)
+        v[i] = v[i] * c + x[i] * s + u[i] * d * (1.0f - c);
+}
+
+void sub_00099AA0(void)
+{
+    static float yaw[2];
+    static double last[2];
+    uint32_t peye, ptgt, pup, view;
+    float eye[3], tgt[3], up[3], off[3], len, target = 0.0f, diff, k;
+    double now;
+    int pad, x, y, i;
+
+    if (MEM32(esp) != 0x0006122Bu) {
+        sub_00099AA0_gen();
+        return;
+    }
+    if (s_look.on < 0)
+        look_init();
+    view = MEM32(edi + 0x10);
+    pad = view == 2 ? 1 : 0;
+    if (!s_look.on) {
+        sub_00099AA0_gen();
+        return;
+    }
+    peye = MEM32(esp + 8);
+    ptgt = MEM32(esp + 12);
+    pup = MEM32(esp + 16);
+
+    /* Stick direction -> target yaw; zero inside the dead zone. */
+    x = s_look.test ? s_look.tx : usb_gamepad_rstick[pad][0];
+    y = s_look.test ? s_look.ty : usb_gamepad_rstick[pad][1];
+    if ((float)x * x + (float)y * y > 9000.0f * 9000.0f)
+        target = atan2f((float)x, (float)y);
+
+    /* Ease toward it the short way round (down = +-180 degrees alike). */
+    now = look_now();
+    k = (float)(now - last[pad]);
+    last[pad] = now;
+    if (k < 0.0f || k > 0.1f)
+        k = 0.1f;
+    k = 1.0f - expf(-k / s_look.tau);
+    diff = target - yaw[pad];
+    while (diff > (float)M_PI) diff -= 2.0f * (float)M_PI;
+    while (diff < -(float)M_PI) diff += 2.0f * (float)M_PI;
+    yaw[pad] += diff * k;
+    if (yaw[pad] > (float)M_PI) yaw[pad] -= 2.0f * (float)M_PI;
+    if (yaw[pad] < -(float)M_PI) yaw[pad] += 2.0f * (float)M_PI;
+    if (target == 0.0f && fabsf(yaw[pad]) < 1e-3f)
+        yaw[pad] = 0.0f;
+
+    for (i = 0; i < 3; i++) {
+        eye[i] = MEMF(peye + 4u * i);
+        tgt[i] = MEMF(ptgt + 4u * i);
+        up[i] = MEMF(pup + 4u * i);
+    }
+    if (s_look.trace) {
+        static double told[2];
+        if (now - told[pad] > 1.0) {
+            told[pad] = now;
+            fprintf(stderr, "[look] view %u pov %u/%u yaw %.1f eye %.2f %.2f %.2f "
+                    "target %.2f %.2f %.2f up %.2f %.2f %.2f\n", view,
+                    MEM32(edi + 0x48), MEM32(edi + 0x4C), yaw[pad] * 57.29578f,
+                    eye[0], eye[1], eye[2], tgt[0], tgt[1], tgt[2], up[0], up[1], up[2]);
+        }
+    }
+    len = sqrtf(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]);
+    if (yaw[pad] != 0.0f && len > 1e-6f) {
+        float d2;
+        for (i = 0; i < 3; i++) {
+            up[i] /= len;
+            off[i] = eye[i] - tgt[i];
+        }
+        d2 = off[0] * off[0] + off[1] * off[1] + off[2] * off[2];
+        /* Looking right = the eye swings left of the target: -yaw about
+         * up (checked on frames: the car's left side, front to the left). */
+        look_rotate(off, up, -yaw[pad]);
+        if (d2 > 2.5f * 2.5f) {
+            for (i = 0; i < 3; i++)
+                MEMF(peye + 4u * i) = tgt[i] + off[i];
+        } else {
+            /* Bumper/hood views look at a point ~1 m ahead: orbiting it
+             * would move the eye off the car, so turn the head instead --
+             * the target goes round the eye, the same turn the other way
+             * round. */
+            for (i = 0; i < 3; i++)
+                MEMF(ptgt + 4u * i) = eye[i] - off[i];
+        }
+    }
+    sub_00099AA0_gen();
 }
 
 /* ── Untranslated instructions ───────────────────────────────────────────
