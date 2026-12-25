@@ -2,18 +2,19 @@
 
 <img src="https://cdn2.steamgriddb.com/logo/4b29fa4efe4fb7bc667c7b301b74d52d.png" alt="Need for Speed: Underground 2" width="520">
 
-### Xbox static recompilation for Nintendo Switch and Linux
+### Xbox static recompilation for Nintendo Switch, Steam Deck and Linux
 
 The original Xbox (NTSC-U) release of **Need for Speed: Underground 2**, lifted
 instruction by instruction to C and running natively, with no emulator.
 
 ![Switch](https://img.shields.io/badge/Nintendo%20Switch-homebrew-E60012?logo=nintendoswitch&logoColor=white)
+![Steam Deck](https://img.shields.io/badge/Steam%20Deck-native-1A9FFF?logo=steamdeck&logoColor=white)
 ![Linux](https://img.shields.io/badge/Linux-x86__64-FCC624?logo=linux&logoColor=black)
 ![Vulkan](https://img.shields.io/badge/Vulkan-1.3-AC162C?logo=vulkan&logoColor=white)
 ![OpenGL](https://img.shields.io/badge/OpenGL-renderer-5586A4?logo=opengl&logoColor=white)
-![Version](https://img.shields.io/badge/version-0.5.10-blue)
+![Version](https://img.shields.io/badge/version-0.6.0-blue)
 
-[Features](#-features) · [Playing on Switch](#-playing-on-switch) · [Building](#%EF%B8%8F-building) · [Configuration](#%EF%B8%8F-configuration) · [Status](#-status)
+[Features](#-features) · [Playing on Switch](#-playing-on-switch) · [Playing on Steam Deck](#-playing-on-steam-deck) · [Building](#%EF%B8%8F-building) · [Configuration](#%EF%B8%8F-configuration) · [Status](#-status)
 
 </div>
 
@@ -22,6 +23,11 @@ instruction by instruction to C and running natively, with no emulator.
 > [!IMPORTANT]
 > **No game data is included.** You need your own copy of the Xbox disc,
 > extracted (`default.xbe`, `NFSUNDER/`, ...).
+>
+> Only the **NTSC-U (USA)** disc works: its `default.xbe` is **4,038,656
+> bytes**. The code is recompiled from that one file; other regions, demos
+> and patched XBEs stop at boot with "This default.xbe is not the supported
+> one".
 
 ## ✨ Features
 
@@ -35,10 +41,20 @@ instruction by instruction to C and running natively, with no emulator.
   passes the game draws every race frame
 - 🔍 **Resolution Scale** in **Options → Video** (Vulkan): 1x, 1.5x
   (default), 2x, 2.5x, applied at once
+- 🔆 **FSR 1 upscaling** (Vulkan, **Options → Video → Upscaling**) when the
+  picture is shown larger than it is rendered
+- 🚗 **Car Lighting** (Vulkan, **Options → Video**): Original, Per-Pixel
+  (default) or Enhanced (glossier paint and glass)
 - 🖼️ **Cleaner picture** (Vulkan): mipmaps with trilinear and anisotropic
   filtering, mipmapped car reflections, FXAA, square pixels in 16:9 races
   (1280x720 at 1.5x); **Anti-Aliasing**, **Anisotropic** (Off-16x) and
   **Square Pixels** in **Options → Video**
+- ⏱️ **Uncapped frame rate** in races and the open world (up to 60 fps;
+  the Xbox game caps them at 30); camera sequences keep their original speed
+- 🎥 **Right-stick camera look** while driving (springs back on release)
+- 🧩 **PC texture packs**: packs that name each `.dds` after the texture
+  (e.g. *Vanilla HD Textures*) replace the game's textures
+  ([Texture packs](#-texture-packs))
 - 🎬 **Full-screen movies** decoded with FFmpeg (VP6)
 - 🔊 **Audio** through an emulated Xbox APU, with 5.1 downmixed to stereo
 - 👥 **Two-player split screen**, with Joy-Con pairs or one sideways Joy-Con
@@ -49,6 +65,9 @@ instruction by instruction to C and running natively, with no emulator.
   names)
 - 💾 Saves stay next to the game in `game/UDATA`; the **Options → Audio**
   volumes (the Xbox game never saved them) are kept in `nfsu2x_options.txt`
+- 🟦 **Steam Deck build**: 16:10 picture with a wider view, FSR, longer draw
+  distance, soft street-light cones, 16-bit render targets, Steam library
+  art ([Playing on Steam Deck](#-playing-on-steam-deck))
 
 ## 🕹️ Playing on Switch
 
@@ -69,9 +88,73 @@ sdmc:/switch/nfsu2x/
     └── ...
 ```
 
-Buttons map by label (Switch A = Xbox A). Settings go in `nfsu2x_env.txt`
-(see [Configuration](#%EF%B8%8F-configuration)) and the log is written to the
+Buttons map by label (Switch A = Xbox A); White = L, Black = R, the right
+stick looks around. Settings go in `nfsu2x_env.txt` (see
+[Configuration](#%EF%B8%8F-configuration)) and the log is written to the
 same folder.
+
+The release `nfsu2x_env.txt` turns the log off (`NFSU2_NO_LOG=1`). For a bug
+report set `NFSU2_NO_LOG=0` and attach `sdmc:/switch/nfsu2x/nfsu2x_log.txt`.
+It also raises the clocks (`NFSU2_CPU_MHZ` / `_GPU_MHZ` / `_MEM_MHZ`; delete
+those lines for the system's clocks). While sys-clk or Horizon OC runs they
+are ignored; set the clocks in its profile instead.
+
+## 🟦 Playing on Steam Deck
+
+1. Unpack `nfsu2x-deck-<version>.tar.gz` anywhere (internal storage or the
+   SD card), e.g. `/home/deck/Games/nfsu2x`.
+2. Put the **extracted** NTSC-U disc into `nfsu2x/game/`.
+3. In Desktop Mode run `nfsu2x-install.sh` once: it adds *Need for Speed
+   Underground 2* with its icon to the applications menu. Then Steam →
+   **Add a Non-Steam Game** → tick it, and play from Game Mode. Library art
+   is set the first time it starts from Steam (visible after a Steam
+   restart).
+
+```
+nfsu2x/
+├── nfsu2x.sh           launcher (Steam starts this)
+├── nfsu2x_env.txt      settings, KEY=VALUE per line (all commented out)
+├── nfsu2x_options.txt  written by the in-game options the port adds
+├── nfsu2x_log.txt      last run's log (.prev.txt the one before)
+├── textures/           optional PC texture pack
+└── game/               extracted disc, saves in game/UDATA
+```
+
+Controls are the Deck's own through Steam Input (Gamepad layout), by label:
+L1/R1 = White/Black, Menu = Start, View = Back. Rumble plays on the Deck's
+haptics. CPU/GPU clocks and the TDP limit stay with Steam's Quick Access →
+Performance and are only logged (`[clock]` lines). Steam launch options
+(`KEY=VALUE %command%`) override `nfsu2x_env.txt`.
+
+Deck defaults (each can be changed in `nfsu2x_env.txt` or Options → Video):
+
+| Setting | Deck default |
+|---|---|
+| Picture | 16:10 with a wider field of view (`NFSU2_ASPECT=16:9` for 16:9) |
+| Resolution scale | 2.5x until changed in Options → Video (1.5x + FSR looks about as sharp and runs faster) |
+| Draw distance | `NFSU2_DRAW_DISTANCE=1.6` (traffic radius, scenery detail), `NFSU2_CAR_DETAIL=4` |
+| Street lights | soft light cones (`RECOMP_VK_SOFT_VOLUMES=0` for the original) |
+| Render targets | 16-bit colour (`RECOMP_VK_HIGH_PRECISION=0` for 8-bit) |
+| Window | fullscreen (`RECOMP_FULLSCREEN=0`; F11 / Alt+Enter toggle) |
+| Replay legend | "Black" reads "RB" (`NFSU2_DECK_TEXT=0`) |
+
+The same build runs on other Linux PCs with SDL2 and a Vulkan driver (the
+Deck defaults apply only on a Deck, or with `NFSU2_DECK=1`). On AMD GPUs
+RADV's DCC is turned off (it showed noisy textures); `RECOMP_VK_DCC=1`
+keeps it.
+
+## 🧩 Texture packs
+
+PC packs for NFSU2 that name every `.dds` after the texture it replaces
+work on every Vulkan build. Put the pack's folder into `textures/` next to
+the game folder (Switch: `sdmc:/switch/nfsu2x/textures/`, Deck: next to
+`nfsu2x.sh`), e.g. `textures/NFSU2_LiveTextures/*.dds`. The first start
+indexes the disc's textures (a few seconds, saved as
+`textures/nfsu2x_texpack.idx`); replacements appear a moment after a
+texture is first drawn. DXT1/3/5 and 32-bit DDS. Front-end textures (stored
+compressed on the disc) are not replaced yet.
+`NFSU2_TEXTURE_PACK=<folder>` uses another folder, `=0` turns packs off,
+`RECOMP_TEXPACK_MB` (default 2048) limits the memory they take.
 
 ## 🛠️ Building
 
@@ -114,10 +197,9 @@ VULKAN=1 JOBS=6 NFSU2_GEN_DIR=/path/to/gen switch/build.sh
 NFSU2_GEN_DIR=/path/to/gen deck/build.sh     # -> deck_out/nfsu2x-deck-<version>.tar.gz
 ```
 
-Copy `nfsu2x/` to the Deck, put the extracted disc in `nfsu2x/game/` and
-add `nfsu2x.sh` to Steam as a non-Steam game (see `deck/README.txt`).
-Vulkan (RADV), fullscreen, Steam Input controls and rumble; CPU/GPU clocks
-stay with Steam's Performance settings and are logged, not changed.
+Builds in Valve's `sniper` SDK image (glibc 2.31) with `-march=x86-64-v3`;
+the binary needs only the system's SDL2 and Vulkan loader. Install as in
+[Playing on Steam Deck](#-playing-on-steam-deck) (also `deck/README.txt`).
 
 </details>
 
@@ -128,6 +210,8 @@ stay with Steam's Performance settings and are logged, not changed.
 | `src/main.c` | boot and runtime defaults |
 | `src/recomp_manual.c` | hand-written overrides of lifted functions |
 | `src/switch_nx.c` | Switch log device, env file, exception handler, loading screen |
+| `src/text_patch.c` | menu string rewrites (Switch/Deck wording, labels of the added options) |
+| `src/texture_pack.c` | PC texture pack index and matching |
 | `config/seed_functions.json` | entry points the static pass cannot see |
 | `xboxrecomp/` | the toolkit (MIT), vendored with this port's changes: NV2A renderers (Vulkan, OpenGL), SDL audio, Switch platform layer, translator fixes |
 | `tools/regen.sh` | XBE → lifted C (`gen/`, never committed) |
@@ -136,16 +220,41 @@ stay with Steam's Performance settings and are logged, not changed.
 
 ## ⚙️ Configuration
 
-On Linux these are ordinary environment variables. On the Switch they go in
-`sdmc:/switch/nfsu2x/nfsu2x_env.txt`, one `KEY=VALUE` per line (`#` starts a
-comment). Anything left out runs at its default, which is the fastest normal
-configuration. Most of the list is for debugging, so the sections below are folded.
+The port reads two files from its folder (`sdmc:/switch/nfsu2x/` on the
+Switch, the `nfsu2x/` folder on the Deck, the working directory on Linux):
+
+| File | Written by | Holds |
+|---|---|---|
+| `nfsu2x_env.txt` | you | the runtime switches below, one `KEY=VALUE` per line, `#` starts a comment |
+| `nfsu2x_options.txt` | the game | the options the port adds to the menus (below); delete it to reset them |
+
+On Linux the switches are ordinary environment variables (the Deck launcher
+exports the `nfsu2x_env.txt` lines that are not already set). Anything left
+out runs at its default. Most of the list is for debugging, so the sections
+below are folded.
 
 ```ini
 # sdmc:/switch/nfsu2x/nfsu2x_env.txt
-RECOMP_GL_SCALE=1.5
+NFSU2_NO_LOG=0
 RECOMP_WIDESCREEN=0
 ```
+
+### In-game options added by the port
+
+| Menu row | Values | `nfsu2x_options.txt` |
+|---|---|---|
+| Options → Video → Car Reflections | On / Off | `reflections=1` |
+| Options → Video → Resolution Scale (Vulkan) | 1x / 1.5x / 2x / 2.5x | `scale=150` |
+| Options → Video → Anti-Aliasing (Vulkan) | Off / On (FXAA) | `fxaa=1` |
+| Options → Video → Anisotropic (Vulkan) | Off / 2x / 4x / 8x / 16x | `aniso=16` |
+| Options → Video → Square Pixels (Vulkan) | Off / On | `square=1` |
+| Options → Video → Upscaling (Vulkan) | Off / FSR | `fsr=1` |
+| Options → Video → Car Lighting (Vulkan) | Original / Per-Pixel / Enhanced | `carlight=1` |
+| Options → Gameplay → Vibration | Off / 10% … 100% | `vibration=100` |
+| Options → Audio (the game's six sliders) | 0 … 1 | `menu_music=`, `game_music=`, `speech=`, `sfx=`, `tires=`, `engine=` |
+
+An environment switch that turns a feature off (e.g. `RECOMP_VK_FXAA=0`)
+wins over the option.
 
 <details>
 <summary><b>Build and code generation</b></summary>
@@ -182,6 +291,15 @@ RECOMP_WIDESCREEN=0
 | `NFSU2_NATIVE_VP6` | Movie decoder: 1 = FFmpeg (default when built with it), 0 = the lifted decoder, 2 = both and compare. |
 | `NFSU2_MOVIE_FLASH=1` | Keep the opening trailer's white flash frames (shown black by default). |
 | `NFSU2_SWITCH_TEXT` | Switch wording in the menus (Start → +, no Xbox Live/hard-disk names): 1 on (Switch default), 0 off. |
+| `NFSU2_NIS_CAP=0` | Uncap camera sequences too (race intros, shops; they then run fast). |
+| `NFSU2_FREE_LOOK=0` | No right-stick camera look (for pad layouts with throttle/gears on the right stick). |
+| `NFSU2_LOOK_MS` | Right-stick look easing time in ms. |
+| `NFSU2_DRAW_DISTANCE` | Traffic radius and scenery detail distance, 1..4 (1 = Xbox; Deck 1.6). |
+| `NFSU2_CAR_DETAIL` | Car models keep their detail N times further, 1..16 (Deck 4). |
+| `NFSU2_ASPECT` | `16:9` (default) or `16:10` (Deck default; Vulkan): widens the view and the 2D layout instead of cutting the sides. |
+| `NFSU2_TEXTURE_PACK` | Texture pack folder (default `textures` next to the game), `=0` off. |
+| `RECOMP_TEXPACK_MB`, `RECOMP_TEXPACK_MAX_SIZE` | Texture pack memory budget (MB, default 2048) and largest side loaded. |
+| `NFSU2_XBE_CHECK=0` | Boot a `default.xbe` other than the NTSC-U one (it will crash). |
 | `NFSU2_EXIT_TRACE=1` | Print the guest state at exit. |
 | `RECOMP_WIDESCREEN=0` | Tell the game the TV is 4:3 (default 16:9). |
 | `RECOMP_CMDLINE` | Command line handed to the title (e.g. `+map intro`). |
@@ -197,6 +315,8 @@ RECOMP_WIDESCREEN=0
 | `NFSU2_NO_LOG=1` / `NFSU2_LOG=0` | No log file, no `[perf]` reports, no profiler. |
 | `NFSU2_LOG_SYNC=1` | Write every log line to the card at once (slow; for hangs). |
 | `NFSU2_LOADER=0` | No loading screen (logo + bar) before the first frame. |
+| `NFSU2_CPU_MHZ`, `NFSU2_GPU_MHZ`, `NFSU2_MEM_MHZ` | Clocks while the game has focus (caps 1785 / 921.6 / 1600; restored on exit). Ignored while sys-clk or Horizon OC runs. |
+| `NFSU2_CLOCK_FORCE=1` | Set the clocks even with sys-clk / Horizon OC running. |
 | `RECOMP_NX_PROFILE` | Sampling profiler into `prof.bin`: 1 = busy threads, 2 = every thread above 2%. |
 | `RECOMP_NX_SHM=1` | Guest RAM from shared memory instead of code memory. |
 | `RECOMP_NX_AUDIO_PRIO=0` | Leave the APU and SDL audio threads at priority 59 (default: above the game threads). |
@@ -204,6 +324,21 @@ RECOMP_WIDESCREEN=0
 | `RECOMP_NX_JOYCON=single` | One sideways Joy-Con per player. |
 | `RECOMP_NX_JOYCON_ROTATE=0` | Don't rotate the sideways Joy-Con stick. |
 | `RECOMP_GUEST_ONE_CORE` | 1 = pin guest threads to one core, 2 = guest threads only (interrupts float). |
+
+</details>
+
+<details>
+<summary><b>Steam Deck and Linux desktop</b></summary>
+
+| Variable | Meaning |
+|---|---|
+| `NFSU2_DECK` | 1 = apply the Deck defaults on any PC, 0 = not even on a Deck. |
+| `NFSU2_DECK_TEXT=0` | Keep "Black" in the replay legend (the Deck shows "RB"). |
+| `NFSU2_CLOCK_LOG=0` | No `[clock]` lines in the log. |
+| `RECOMP_FULLSCREEN` | 1 = fullscreen (Deck default), 0 = window; F11 / Alt+Enter toggle. |
+| `RECOMP_PRESENT_FILL=1` | With `NFSU2_ASPECT=16:9`: fill a 16:10 screen's height, sides cut. |
+| `RECOMP_WINDOW_TITLE`, `RECOMP_WINDOW_ICON=<bmp>` | Window title and icon. |
+| `RECOMP_VK_DCC=1` | AMD: keep RADV's DCC (off by default: noisy textures). |
 
 </details>
 
@@ -255,6 +390,16 @@ RECOMP_WIDESCREEN=0
 | `RECOMP_VK_SQUARE=0` | Vulkan: in 16:9, no extra 4/3 columns for square pixels (races 960x720 instead of 1280x720 at 1.5x). |
 | `RECOMP_GL_SCALE_X` | Vulkan: a different horizontal scale (absolute; Resolution Scale keeps the ratio). |
 | `RECOMP_VK_CUBE=0` | Vulkan: no cube maps (car reflections off), whatever Options → Video says. |
+| `RECOMP_VK_FSR=0`, `RECOMP_VK_FSR_SHARP` | Vulkan: no FSR; RCAS sharpness in stops (default 0.25, lower = sharper). |
+| `RECOMP_VK_PIXEL_LIGHT=0` | Vulkan: original per-vertex car lighting, whatever Options → Video says. |
+| `RECOMP_VK_SOFT_VOLUMES` | Vulkan: soft street-light cones (Deck default 1). |
+| `RECOMP_VK_HIGH_PRECISION` | Vulkan: 16-bit render targets (Deck default 1). |
+| `RECOMP_VK_NEON_LIGHT=1`, `RECOMP_VK_NEON_GAIN`, `RECOMP_VK_NEON_FLOOR` | Vulkan, experimental: car neon lights the body and the floor. |
+| `RECOMP_VK_INSTANCE=0` | Vulkan: don't merge repeated draws into instanced ones. |
+| `RECOMP_VK_ASYNC_PRESENT=0` | Vulkan: present on the renderer thread (Switch default: a worker thread). |
+| `RECOMP_VK_NAT=0`, `RECOMP_VK_SYNC=0`, `RECOMP_VK_STATE_CACHE=0`, `RECOMP_CULL=0` | Vulkan: turn off one renderer optimisation each (early Z, barrier pruning, state reuse, off-screen batch skip). |
+| `RECOMP_DRAW_STATS=1` | Draws, draw calls, barriers and descriptor writes per frame. |
+| `RECOMP_VK_DUMP_PRESENT=<w>x<h>` | Headless: dump frames as presented on a w x h screen. |
 | `RECOMP_VK_HEADLESS=1` | Vulkan on Linux: no window (also implied by `SDL_VIDEODRIVER=offscreen`). |
 | `RECOMP_VK_VALIDATION=1` | Vulkan on Linux: Khronos validation layer. |
 | `RECOMP_VK_TRACE=<n>` | Vulkan: name every step of the first n draws/clears/flips. |
@@ -321,15 +466,19 @@ RECOMP_WIDESCREEN=0
 | `RECOMP_FORCE_RETURN` | Read but currently has no effect. |
 
 </details>
+
 ## 🚦 Status
 
 | Platform | State |
 |---|---|
-| 🐧 Linux | Boot, movies, profile, Main Menu, Quick Race and Career, with audio |
-| 🎮 Switch hardware | Boot, movies, profile load/create, Main Menu, races |
+| 🎮 Switch hardware | Playable: Career, Quick Race, split screen, audio, rumble (Vulkan build recommended) |
+| 🟦 Steam Deck | Playable (first tested with v0.6.0) |
+| 🐧 Linux | Playable with SDL2 and Vulkan or OpenGL |
+| Eden (emulator) | OpenGL build reaches the Main Menu; the Vulkan build does not run (NVK submissions never complete) |
 
-Still open: cube maps on OpenGL (Vulkan has them: car reflections), bump/dot-product texture modes, fixed-function
-lighting.
+Still open: cube maps on OpenGL (Vulkan has them; new renderer work goes
+into Vulkan only), bump/dot-product texture modes, fixed-function lighting,
+compressed front-end textures in texture packs.
 
 ## 📚 More
 
