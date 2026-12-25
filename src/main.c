@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <string.h>
 
 #include <xbox/xboxrecomp.h>
@@ -346,6 +347,32 @@ static int game_main(void)
         return 1;
     }
     printf("XBE %s: %zu bytes\n", xbe_path, xbe_size);
+
+    /* The lifted code is this one XBE (NTSC-U, built 2004-11-22): another
+     * region, a demo or NFSU1 boots into wrong addresses and crashes on the
+     * first call (issue #51). Header +0x114 = link time, +0x118 = cert VA,
+     * cert +0x08 = title ID. NFSU2_XBE_CHECK=0 skips this. */
+    if (!getenv("NFSU2_XBE_CHECK") || strcmp(getenv("NFSU2_XBE_CHECK"), "0") != 0) {
+        const uint8_t *x = (const uint8_t *)xbe_data;
+        uint32_t base = 0, stamp = 0, cert = 0, title = 0;
+        if (xbe_size >= 0x178 && memcmp(x, "XBEH", 4) == 0) {
+            memcpy(&base, x + 0x104, 4);
+            memcpy(&stamp, x + 0x114, 4);
+            memcpy(&cert, x + 0x118, 4);
+            cert -= base;
+            if (cert <= xbe_size - 0x0C)
+                memcpy(&title, x + cert + 0x08, 4);
+        }
+        printf("XBE title %08X, link time %08X\n", title, stamp);
+        if (xbe_size != 4038656 || stamp != 0x41724013u || title != 0x4541005Au) {
+            fatal("This default.xbe is not the supported one. The port needs "
+                  "Need for Speed Underground 2 for the Xbox, NTSC-U (USA) "
+                  "disc: default.xbe of 4038656 bytes. Other regions, demos "
+                  "and patched XBEs do not work.");
+            free(xbe_data);
+            return 1;
+        }
+    }
 
     if (!xbox_MemoryLayoutInit(xbe_data, xbe_size)) {
         fatal("Failed to initialise the Xbox memory layout "
